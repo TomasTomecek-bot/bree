@@ -1271,10 +1271,9 @@ mod tests {
 
     #[test]
     fn agy_harness_and_per_harness_keys_parse() {
-        let p = parse(
-            "harness: agy\nharnesses: [agy]\nharness-command:\n  agy: [agy, --mode, auto]\n",
-        )
-        .unwrap();
+        let p =
+            parse("harness: agy\nharnesses: [agy]\nharness-command:\n  agy: [agy, --mode, auto]\n")
+                .unwrap();
         assert_eq!(p.harness, Some(Harness::Agy));
         assert_eq!(p.harnesses, [Harness::Agy]);
         assert_eq!(p.harness_command.agy, ["agy", "--mode", "auto"]);
