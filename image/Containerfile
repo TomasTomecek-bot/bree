@@ -54,10 +54,30 @@ RUN npm install -g "@opencode/cli@$OPENCODE_VERSION" \
     && npm cache clean --force \
     && opencode --version
 
-# Antigravity CLI (agy).
-RUN curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- -d /usr/local/bin \
-    && rm -rf /root/.gemini \
-    && agy --version
+# Antigravity CLI (agy), Google's Gemini coding agent, pinned by its release
+# build. Google's installer (antigravity.google/cli/install.sh) only installs
+# the latest release, so this does its steps by hand: the tarball from the
+# release manifest for that build, checked against the manifest's sha512, holds
+# one static binary named antigravity. The manifests are at
+# https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_<amd64|arm64>.json.
+# AGY_CLI_DISABLE_AUTO_UPDATE keeps the running CLI at the pin; without it agy
+# tries to replace its own binary in the background.
+ARG AGY_VERSION=1.5.19
+ARG AGY_BUILD=4821414830800896
+ENV AGY_CLI_DISABLE_AUTO_UPDATE=true
+RUN machine=$(uname -m) \
+    && case "$machine" in \
+         x86_64) dir=linux-x64 file=cli_linux_x64 sha=8160da6ceef2b7b62bb4a630b54b3fb4ee5283377509230736880c4ba4815e848a25cf346954a98134b647eb2f5d34e0364e77fbf74367ffd7dc29c525ddd82d ;; \
+         aarch64) dir=linux-arm file=cli_linux_arm64 sha=eeecedfc2a63af281e245d73bb69f949a17c6d3ebcd3d023220056ddcc05e204a00d1d0ea77f68741b2fc15a1f66f740bc0e3bf800d734721c60938e61653010 ;; \
+         *) echo "agy: unsupported architecture $machine" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSLo /tmp/agy.tar.gz \
+        "https://storage.googleapis.com/antigravity-public/antigravity-cli/$AGY_VERSION-$AGY_BUILD/$dir/$file.tar.gz" \
+    && echo "$sha  /tmp/agy.tar.gz" | sha512sum -c - \
+    && tar -xzf /tmp/agy.tar.gz -C /tmp antigravity \
+    && install -m 0755 /tmp/antigravity /usr/local/bin/agy \
+    && rm -rf /tmp/antigravity /tmp/agy.tar.gz \
+    && agy --version | grep -qxF "$AGY_VERSION"
 
 # gws (googleworkspace/cli), pinned by the release version. The archives are
 # per architecture and the musl build is static, so it runs on this glibc image
