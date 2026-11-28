@@ -889,7 +889,8 @@ is captured; `--dry-run` and refused files keep it.
 ### Host target
 
 `render --target host` applies the managed-copy rule (above, `bree render`) to
-`~/.claude`, `~/.pi/agent`, `~/.config/opencode` and `~/.gemini/antigravity-cli`.
+`~/.claude`, `~/.pi/agent`, `~/.config/opencode` and
+`~/.gemini/antigravity-cli`.
 It decides every file
 before it writes any. A rendered file is `installed` when it is not there,
 `current` when it already is what the render would write (and executable,
@@ -1015,8 +1016,8 @@ pools:
 ```
 
 A tier entry is either `model` (the id), with optional per-harness ids under the
-harness name (`claude`, `pi`, `opencode`, `agy`; opencode and pi address models as
-`provider/model`) and an optional `name` (the display name, which defaults to
+harness name (`claude`, `pi`, `opencode`, `agy`; opencode and pi address models
+as `provider/model`) and an optional `name` (the display name, which defaults to
 the model id), or `fallback` alone, naming another tier of the same pool whose
 entry is used as a whole. Fallback chains are followed until a tier with a
 model. Pool and tier names are letters, digits, `-` and `_`. A tier with neither
@@ -1116,7 +1117,7 @@ with the broker and passes its short-lived token instead, are the later step.
 - Fedora (the current release; 45 today);
 - the harnesses, each pinned: Claude Code (by the installer's version argument,
   auto-updater off), pi and opencode (npm, pinned versions), and agy
-  (Antigravity CLI);
+  (Antigravity CLI, by its release build and sha512, auto-updater off);
 - nested rootless podman with `containers/*.conf` settings based on those of
   `quay.io/podman/stable`, and `rpm --setcaps shadow-utils` for `newuidmap`.
   Since the image has no home of its own, the settings that would live in the

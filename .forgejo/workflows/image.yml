@@ -90,11 +90,13 @@ jobs:
               gws --version
               jira version
               gh --version
+              agy --version
               bree --version
               podman --version
               test "$(id -un)" = agent
               test "$DISABLE_AUTOUPDATER" = 1
               test "$OPENCODE_DISABLE_AUTOUPDATE" = 1
+              test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true
               grep -qx "1000:1001:64535" /etc/subuid
               getcap /usr/bin/newuidmap | grep -q cap_setuid
               test "$(stat -f -c %T /var/tmp)" != overlayfs
