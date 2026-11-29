@@ -55,6 +55,10 @@ pub fn inventory(r: &Render) -> Vec<Inventory> {
                 .map(|u| Item {
                     file: match kind {
                         Kind::Rules => file_of(kind),
+                        // agy gets its commands as skills.
+                        Kind::Commands if h.harness == Harness::Agy => {
+                            render::command_path(h.harness, &u.block)
+                        }
                         Kind::Commands => format!("{}.md", u.block),
                         _ => u.block.clone(),
                     },
@@ -301,6 +305,26 @@ claude: 4 rules, 2 skills, 1 command, 1 settings file, 1 file, 3 unused
             ),
             "{out}"
         );
+    }
+
+    #[test]
+    fn agy_lists_its_commands_as_the_skills_they_render_to() {
+        let t = crate::config::testutil::TempDir::new("contents-agy");
+        let root = t.0.join("r");
+        std::fs::create_dir_all(root.join("commands")).unwrap();
+        std::fs::write(root.join("commands/notes.md"), "Write notes\n").unwrap();
+        let file = t.0.join("p.yaml");
+        std::fs::write(&file, "harness: agy\ncommands: all\n").unwrap();
+        let p = crate::profile::load(&file, "p", &env()).unwrap();
+        let opts = Options {
+            harnesses: &[],
+            adds: &[],
+            vars: &[],
+            container: true,
+        };
+        let r = crate::render::render(&p, &file, &[root], &opts).unwrap();
+        let inv = inventory(&r);
+        assert_eq!(inv[0].commands[0].file, "skills/notes/SKILL.md");
     }
 
     #[test]

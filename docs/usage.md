@@ -174,6 +174,14 @@ writes for Claude Code, followed by the profile's settings blocks.
 `~/.config/opencode` instead, and refuses to overwrite files edited by hand
 unless you pass `--force` (design, "Host target").
 
+agy reads no commands directory, so for agy each command block
+`commands/<name>.md` becomes a skill,
+`~/.gemini/antigravity-cli/skills/<name>/SKILL.md`, which agy offers as
+`/<name>`. Its front matter is `name` and a `description`: the command's own
+`description` front matter, or else the first non-empty line of its body. The
+body follows as it is. A skill and a command of the same name cannot both go to
+agy, so such a profile fails to render.
+
 ### `bree check`
 
 Renders in memory, compares with the files on disk and writes nothing. It prints

@@ -248,7 +248,7 @@ How each kind of file goes back:
 |---|---|
 | settings (`settings.json`, `opencode.json`) | The difference between what bree wrote and the file now, as a JSON Merge Patch, merged into the last settings block the profile lists for that harness, or into the block `--into NAME` names, which must be in that list. Keys the renderer set itself are skipped: the tier model env vars, `skipAutoPermissionPrompt`, and bree's auto mode entry in `autoMode.environment` together with the `"$defaults"` it seeded, so that what bree says about the container never lands in a block. A key whose value in a source block holds a placeholder is refused and printed, for the same reason as below. A `.jsonc` source keeps its comments only where the patch does not touch them; when that is not possible, `capture` refuses that file and prints the patch. |
 | plain files (`files/`) | Copied back over the file of the block the manifest says produced it, since plain files are never templated. |
-| skills, commands | Copied back as for plain files only when the source has no placeholder. Otherwise, as for rules, each diff hunk is applied to the source file, and a hunk that touches a line with a placeholder (`{{tier.X}}`, `{{var.X}}`) is refused and printed, so a rendered model id or variable value never replaces the placeholder in the source. Placeholders render within their line, so the other lines map one to one. |
+| skills, commands | Copied back as for plain files only when the source has no placeholder. Otherwise, as for rules, each diff hunk is applied to the source file, and a hunk that touches a line with a placeholder (`{{tier.X}}`, `{{var.X}}`) is refused and printed, so a rendered model id or variable value never replaces the placeholder in the source. Placeholders render within their line, so the other lines map one to one. agy's `skills/<name>/SKILL.md` of a command goes back to `commands/<name>.md`: a hunk in the body (the manifest's `lines`) is applied to the command's body as above, and a hunk that touches the front matter bree generated is refused and printed, since that front matter is no text of the block. |
 | rules (`CLAUDE.md`, `AGENTS.md`) | Each diff hunk is mapped to the rules block whose lines it falls in (the manifest records each block's line range) and applied there. A hunk that spans two blocks, or touches a line with a placeholder such as `{{tier.big}}`, cannot be reversed safely: `capture` refuses it and prints it with the block names. |
 | files the harness created (a new skill, a new command) | Not captured by default, since harnesses also create files nobody wants to keep. `--add PATH` adopts one as a new block in the root `--to-root DIR` names, which must be one of the configured roots (default: the root that holds the profile). A profile with `skills: all` renders it from the next start; otherwise `capture` prints the line to add to the profile, and never edits the profile itself. |
 
@@ -716,7 +716,7 @@ container home (container target) or the host home (host target).
 |---|---|---|---|---|
 | rules | `CLAUDE.md` | `AGENTS.md` | `AGENTS.md` | `~/.gemini/config/AGENTS.md` |
 | skills | `skills/<skill>/` | `skills/<skill>/` | `skills/<skill>/` (opencode 2.2.6 reads both `skill/` and `skills/` in its config directory) | `skills/<skill>/` |
-| commands | `commands/<name>.md` | `prompts/<name>.md` | `command/<name>.md` | `commands/<name>.md` |
+| commands | `commands/<name>.md` | `prompts/<name>.md` | `command/<name>.md` | `skills/<name>/SKILL.md` |
 | settings | `settings.json` | `settings.json` | `opencode.json` | `settings.json` |
 | files | `files/claude/<name>/*` as is | `files/pi/<name>/*` as is (`APPEND_SYSTEM.md`, `models.json`, `auth.json`) | `files/opencode/<name>/*` as is | `files/agy/<name>/*` as is |
 
@@ -728,6 +728,20 @@ manifest and the host state still record the file as `AGENTS.md` of agy, next to
 the others, and `render` and `check` show it where it lives. bree does not
 remove `~/.gemini/config` when the file goes, because agy keeps its own files
 there.
+
+agy gets its commands as skills. agy 1.5.19 reads no `commands/` directory, and
+it offers each skill as `/<name>`, so a command block `commands/<name>.md`
+renders as `skills/<name>/SKILL.md`. Its front matter is `name: <name>` and a
+`description`: the command's own `description` front matter when it has one,
+else the first non-empty line of its body, and a command with neither is an
+error. The rest of the command's front matter is dropped, and its body follows
+unchanged, with placeholders rendered as in any command. In the manifest the
+file has kind `commands`, the command block as its source and `lines`, the range
+of the body in the output, which maps one to one to the block's lines after its
+own front matter. A skill block and a command block of the same name would both
+write `skills/<name>/SKILL.md`, so such a profile fails to render with an error
+that names both blocks. Claude Code, pi and opencode keep their commands as
+commands.
 
 For Claude Code on a pool other than `claude`, the renderer also sets
 `env.ANTHROPIC_DEFAULT_OPUS_MODEL`, `env.ANTHROPIC_DEFAULT_SONNET_MODEL` and
@@ -840,7 +854,8 @@ The manifest is a JSON object with the keys `bree` (version), `profile`,
 `harness`, `roots` (a list of `name` and absolute `path`) and `files`, sorted by
 path. Each file has `path`, `sha256`, `kind` (`rules`, `skills`, `commands`,
 `settings` or `files`) and `sources`, a list of `block` and `root`, plus `lines`
-(first and last line, 1-based) for a rules block.
+(first and last line, 1-based) for a rules block and for the body of an agy
+command (below, "What the renderer writes").
 
 The bookkeeping directory is `~/.local/state/bree/` in the home of the target,
 and every `rendered/`, `carried/` and `overridden/` path below is under it. For
