@@ -378,6 +378,52 @@ mod tests {
     }
 
     #[test]
+    fn an_agy_command_skill_maps_to_its_command_block() {
+        let f = Fixture::new("agy-cmd");
+        fs::write(&f.profile, "harness: agy\ncommands: all\n").unwrap();
+        assert!(f.written().rows.is_empty());
+        let dir = f.out().join(".gemini/antigravity-cli");
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join(render::MANIFEST)).unwrap()).unwrap();
+        let entry = &manifest["files"][0];
+        assert_eq!(entry["path"], "skills/c/SKILL.md");
+        assert_eq!(entry["kind"], "commands");
+        assert_eq!(
+            entry["sources"],
+            serde_json::json!([{"block": "c", "root": "root", "lines": [5, 5]}])
+        );
+        assert!(!dir.join("commands").exists());
+
+        // A hand edit of the body is the command's, and shows where it is.
+        let skill = dir.join("skills/c/SKILL.md");
+        fs::write(&skill, "---\nname: c\ndescription: cmd\n---\ncmd edited\n").unwrap();
+        let r = f.check(&Ignore::default());
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0].state, State::Modified);
+        assert_eq!(r.rows[0].path, skill.display().to_string());
+        assert!(
+            r.rows[0]
+                .diff
+                .starts_with("--- a/.gemini/antigravity-cli/skills/c/SKILL.md\n"),
+            "{}",
+            r.rows[0].diff
+        );
+
+        // A change to the command block makes the skill stale.
+        write(&f.render(&[]), &f.out(), &f.out()).unwrap();
+        fs::write(f.root.join("commands/c.md"), "cmd\nmore\n").unwrap();
+        let r = f.check(&Ignore::default());
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(
+            r.rows[0].state,
+            State::Stale {
+                added: 1,
+                removed: 0
+            }
+        );
+    }
+
+    #[test]
     fn nothing_on_disk_is_all_missing() {
         let f = Fixture::new("missing");
         let r = f.check(&Ignore::default());

@@ -139,12 +139,16 @@ fn rules_file(h: Harness) -> &'static str {
     }
 }
 
-fn commands_dir(h: Harness) -> &'static str {
+/// Where a command block renders, relative to the harness directory. agy
+/// gets its commands as skills, since agy 1.5.19 reads no `commands/`
+/// directory and offers skills as `/<name>` (docs/design.md, "What the
+/// renderer writes").
+pub fn command_path(h: Harness, name: &str) -> String {
     match h {
-        Harness::Claude => "commands",
-        Harness::Pi => "prompts",
-        Harness::Opencode => "command",
-        Harness::Agy => "commands",
+        Harness::Claude => format!("commands/{name}.md"),
+        Harness::Pi => format!("prompts/{name}.md"),
+        Harness::Opencode => format!("command/{name}.md"),
+        Harness::Agy => format!("skills/{name}/SKILL.md"),
     }
 }
 
@@ -549,8 +553,12 @@ fn render_harness(ctx: &Ctx, p: &Profile, vars: &Vars, h: Harness) -> Result<Har
         }
     }
     for b in &commands {
-        let path = format!("{}/{}.md", commands_dir(h), b.name);
-        files.put(h, text_file(ctx, b, path, Kind::Commands, tpl)?)?;
+        let f = if h == Harness::Agy {
+            command_skill(ctx, b, tpl)?
+        } else {
+            text_file(ctx, b, command_path(h, &b.name), Kind::Commands, tpl)?
+        };
+        files.put(h, f)?;
     }
     if let Some(f) = render_settings(ctx, p, &settings, tpl, h)? {
         files.put(h, f)?;
@@ -657,6 +665,98 @@ fn text_file(ctx: &Ctx, b: &Block, path: String, kind: Kind, tpl: &Tpl) -> Resul
         bytes: text.into_bytes(),
         kind,
         sources: vec![ctx.source(b)],
+        executable: false,
+    })
+}
+
+/// A command block's text split at its YAML front matter: the front matter
+/// between a first line `---` and the next line `---`, and the body after
+/// it. Text without both lines has no front matter.
+fn split_front_matter(text: &str) -> (Option<&str>, &str) {
+    let Some(rest) = text.strip_prefix("---\n") else {
+        return (None, text);
+    };
+    let mut at = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end_matches('\n') == "---" {
+            return (Some(&rest[..at]), &rest[at + line.len()..]);
+        }
+        at += line.len();
+    }
+    (None, text)
+}
+
+/// A string as a YAML scalar: plain when it is a simple name, else
+/// double-quoted (a JSON string is a valid YAML double-quoted scalar).
+fn yaml_scalar(s: &str) -> String {
+    let simple = s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !matches!(s, "true" | "false" | "null" | "yes" | "no" | "on" | "off");
+    if simple {
+        s.to_string()
+    } else {
+        serde_json::to_string(s).expect("a string serializes")
+    }
+}
+
+/// A command for agy: a skill `skills/<name>/SKILL.md` whose front matter is
+/// `name` and `description`, followed by the command's body unchanged. The
+/// description is the command's own `description` front matter, or else the
+/// first non-empty line of its body; other front matter is dropped. The
+/// source records the lines of the body in the output, which map one to one
+/// to the lines after the block's own front matter.
+fn command_skill(ctx: &Ctx, b: &Block, tpl: &Tpl) -> Result<File> {
+    let file = b.path.display().to_string();
+    let text = template_file(&read_text(&b.path)?, tpl, &file)?;
+    let (front, body) = split_front_matter(&text);
+    let mut description = None;
+    if let Some(front) = front {
+        if let yaml::NodeKind::Map(entries) = yaml::parse(front, &file)?.kind {
+            for (k, v) in entries {
+                if !matches!(&k.kind, yaml::NodeKind::Scalar { value, .. } if value == "description")
+                {
+                    continue;
+                }
+                match v.kind {
+                    yaml::NodeKind::Scalar { value, .. } => description = Some(value),
+                    _ => {
+                        return Err(Error::new(format!(
+                            "{file}: description: expected a string"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    let description = description
+        .filter(|d| !d.trim().is_empty())
+        .or_else(|| {
+            body.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(str::to_string)
+        })
+        .ok_or_else(|| {
+            Error::new(format!(
+                "{file}: agy renders commands as skills, which need a description: \
+                 add `description` front matter or a non-empty body"
+            ))
+        })?;
+    let head = format!(
+        "---\nname: {}\ndescription: {}\n---\n",
+        yaml_scalar(&b.name),
+        yaml_scalar(&description)
+    );
+    let first = head.matches('\n').count() + 1;
+    let count = body.lines().count();
+    let mut source = ctx.source(b);
+    source.lines = (count > 0).then(|| (first, first + count - 1));
+    Ok(File {
+        path: command_path(Harness::Agy, &b.name),
+        bytes: format!("{head}{body}").into_bytes(),
+        kind: Kind::Commands,
+        sources: vec![source],
         executable: false,
     })
 }
@@ -1655,10 +1755,10 @@ mod tests {
             ["agy", "OUT/.gemini/config/AGENTS.md", "installed"]
         );
         assert_eq!(
-            w.rows[1],
+            w.rows[2],
             [
                 "agy",
-                "OUT/.gemini/antigravity-cli/commands/c.md",
+                "OUT/.gemini/antigravity-cli/skills/c/SKILL.md",
                 "installed"
             ]
         );
@@ -1720,10 +1820,146 @@ mod tests {
             "harness: agy\nrules: [a]\ncommands: [c]\nsettings:\n  agy: [s]\n",
         );
         assert_eq!(text(&out, Harness::Agy, "AGENTS.md"), "alpha\n");
-        assert_eq!(text(&out, Harness::Agy, "commands/c.md"), "cmd");
+        assert_eq!(
+            text(&out, Harness::Agy, "skills/c/SKILL.md"),
+            "---\nname: c\ndescription: cmd\n---\ncmd"
+        );
         assert_eq!(
             text(&out, Harness::Agy, "settings.json"),
             "{\n  \"a\": 1\n}\n"
+        );
+        assert_eq!(paths(&out, Harness::Agy).len(), 3, "no commands/ file");
+    }
+
+    const COMMAND: &str = "---\ndescription: Write the notes\nallowed-tools: Bash\n---\n\
+                           Notes for {{var.v}}.\n\nSecond line.\n";
+
+    #[test]
+    fn agy_commands_render_as_skills_and_others_stay_commands() {
+        let t = TempDir::new("agy-cmd");
+        let r = root(&t, "r", &[("commands/notes.md", COMMAND)]);
+        let out = try_render(
+            &t,
+            &[r],
+            "harness: agy\nharnesses: [agy, claude, pi, opencode]\ncommands: [notes]\n",
+            &[],
+            &["v=1.0"],
+        )
+        .unwrap();
+        let f = file(&out, Harness::Agy, "skills/notes/SKILL.md");
+        assert_eq!(
+            String::from_utf8(f.bytes.clone()).unwrap(),
+            "---\nname: notes\ndescription: \"Write the notes\"\n---\nNotes for 1.0.\n\nSecond line.\n"
+        );
+        assert_eq!(f.kind, Kind::Commands);
+        assert_eq!(
+            f.sources,
+            [Source {
+                block: "notes".into(),
+                root: "r".into(),
+                lines: Some((5, 7)),
+            }]
+        );
+        assert_eq!(paths(&out, Harness::Agy), ["skills/notes/SKILL.md"]);
+        let rendered = COMMAND.replace("{{var.v}}", "1.0");
+        assert_eq!(text(&out, Harness::Claude, "commands/notes.md"), rendered);
+        assert_eq!(text(&out, Harness::Pi, "prompts/notes.md"), rendered);
+        assert_eq!(text(&out, Harness::Opencode, "command/notes.md"), rendered);
+        assert!(
+            file(&out, Harness::Claude, "commands/notes.md").sources[0]
+                .lines
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn agy_command_description_falls_back_to_the_first_body_line() {
+        let t = TempDir::new("agy-desc");
+        let r = root(
+            &t,
+            "r",
+            &[
+                (
+                    "commands/bare.md",
+                    "\n\n  Review the diff: be brief  \nmore\n",
+                ),
+                (
+                    "commands/fm.md",
+                    "---\nargument-hint: [file]\n---\n\nCheck {{var.v}}\n",
+                ),
+                (
+                    "commands/blank.md",
+                    "---\ndescription: \"\"\n---\nUse blank\n",
+                ),
+            ],
+        );
+        let out = try_render(&t, &[r], "harness: agy\ncommands: all\n", &[], &["v=x"]).unwrap();
+        assert_eq!(
+            text(&out, Harness::Agy, "skills/bare/SKILL.md"),
+            "---\nname: bare\ndescription: \"Review the diff: be brief\"\n---\n\
+             \n\n  Review the diff: be brief  \nmore\n"
+        );
+        assert_eq!(
+            file(&out, Harness::Agy, "skills/bare/SKILL.md").sources[0].lines,
+            Some((5, 8))
+        );
+        assert_eq!(
+            text(&out, Harness::Agy, "skills/fm/SKILL.md"),
+            "---\nname: fm\ndescription: \"Check x\"\n---\n\nCheck x\n"
+        );
+        assert_eq!(
+            text(&out, Harness::Agy, "skills/blank/SKILL.md"),
+            "---\nname: blank\ndescription: \"Use blank\"\n---\nUse blank\n"
+        );
+        // The rendered front matter parses, with the description intact.
+        let skill = text(&out, Harness::Agy, "skills/bare/SKILL.md");
+        let (front, _) = split_front_matter(&skill);
+        let node = yaml::parse(front.unwrap(), "SKILL.md").unwrap();
+        let yaml::NodeKind::Map(entries) = node.kind else {
+            panic!("not a map")
+        };
+        assert!(matches!(
+            &entries[1].1.kind,
+            yaml::NodeKind::Scalar { value, .. } if value == "Review the diff: be brief"
+        ));
+    }
+
+    #[test]
+    fn agy_command_without_a_description_is_an_error() {
+        let t = TempDir::new("agy-nodesc");
+        let r = root(&t, "r", &[("commands/empty.md", "---\nx: 1\n---\n\n")]);
+        let err = try_render(&t, &[r], "harness: agy\ncommands: [empty]\n", &[], &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("commands/empty.md"), "{err}");
+        assert!(err.contains("need a description"), "{err}");
+    }
+
+    #[test]
+    fn agy_skill_and_command_of_one_name_is_an_error_naming_both() {
+        let t = TempDir::new("agy-clash");
+        let r = root(
+            &t,
+            "r",
+            &[
+                ("skills/review/SKILL.md", "---\nname: review\n---\nskill\n"),
+                ("commands/review.md", "command\n"),
+            ],
+        );
+        let profile = "harness: agy\nharnesses: [agy, claude]\nskills: all\ncommands: all\n";
+        let err = try_render(&t, std::slice::from_ref(&r), profile, &[], &[])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "agy: skills/review/SKILL.md is produced twice, by skills block `review` (r) \
+             and commands block `review` (r)"
+        );
+        // Claude Code keeps both: they do not share a path there.
+        let out = do_render(&t, &[r], "harness: claude\nskills: all\ncommands: all\n");
+        assert_eq!(
+            paths(&out, Harness::Claude),
+            ["commands/review.md", "skills/review/SKILL.md"]
         );
     }
 
