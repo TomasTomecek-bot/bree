@@ -13,7 +13,7 @@ use similar::{ChangeTag, TextDiff};
 use crate::error::Result;
 use crate::profile::{Harness, PerHarness};
 use crate::render::{
-    self, Render, canonical, digest, harness_dir, io_err, read_optional, rendered_copy,
+    self, Render, canonical, digest, harness_dir, io_err, live_path, read_optional, rendered_copy,
 };
 use crate::yaml;
 
@@ -204,13 +204,13 @@ pub fn check(render: &Render, base: &Path, ignore: &Ignore) -> Result<Report> {
     let mut rows = Vec::new();
     let mut total = 0;
     for h in &render.harnesses {
-        let rel = harness_dir(h.harness);
-        let dir = base.join(rel);
+        let dir = base.join(harness_dir(h.harness));
+        let live = |path: &str| base.join(live_path(h.harness, path));
         let ignore = ignore.get(h.harness);
         let old = render::read_manifest(&dir)?.unwrap_or_default();
-        let shown_path = |path: &str| base.join(rel).join(path).display().to_string();
+        let shown_path = |path: &str| live(path).display().to_string();
         let mut row = |path: &str, state: State, disk: &str, rendered: &str| {
-            let title = format!("{rel}/{path}");
+            let title = live_path(h.harness, path);
             rows.push(Row::new(
                 h.harness,
                 shown_path(path),
@@ -223,7 +223,7 @@ pub fn check(render: &Render, base: &Path, ignore: &Ignore) -> Result<Report> {
         for f in &h.files {
             total += 1;
             let rendered = String::from_utf8_lossy(&f.bytes);
-            let Some(disk) = read_optional(&dir.join(&f.path))? else {
+            let Some(disk) = read_optional(&live(&f.path))? else {
                 row(&f.path, State::Missing, "", &rendered);
                 continue;
             };
@@ -251,7 +251,7 @@ pub fn check(render: &Render, base: &Path, ignore: &Ignore) -> Result<Report> {
             if h.files.iter().any(|f| &f.path == path) {
                 continue;
             }
-            if let Some(disk) = read_optional(&dir.join(path))? {
+            if let Some(disk) = read_optional(&live(path))? {
                 total += 1;
                 row(path, State::Extra, &String::from_utf8_lossy(&disk), "");
             }

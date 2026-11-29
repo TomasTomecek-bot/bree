@@ -21,14 +21,14 @@ use crate::error::{Error, Result};
 use crate::profile::Harness;
 use crate::render::{
     self, BOOKKEEPING, Change, File, HarnessRender, Render, Written, align, apply, bookkeeping,
-    harness_dir, io_err, is_executable, manifest_files, read_optional, rendered_copy,
+    harness_dir, io_err, is_executable, live_path, manifest_files, read_optional, rendered_copy,
     safe_relative, write_atomic,
 };
 use crate::role;
 
 /// A path in a harness directory as the rows show it, with `~` for the home.
-fn shown(rel: &str, path: &str) -> String {
-    format!("~/{rel}/{path}")
+fn shown(h: Harness, path: &str) -> String {
+    format!("~/{}", live_path(h, path))
 }
 
 // --------------------------------------------------------------- records
@@ -287,12 +287,12 @@ pub fn plan<'a>(
 ) -> Result<Plan<'a>> {
     let mut harnesses = Vec::new();
     for h in &render.harnesses {
-        let dir = home.join(harness_dir(h.harness));
+        let live = |path: &str| home.join(live_path(h.harness, path));
         let ignore = ignore.get(h.harness);
         let recorded = records.of(h.harness);
         let mut files = Vec::new();
         for f in &h.files {
-            let target = dir.join(&f.path);
+            let target = live(&f.path);
             let disk = read_optional(&target)?;
             // Only a file that differs from the render needs its history.
             let last = match (&disk, recorded.iter().find(|r| r.path == f.path)) {
@@ -309,7 +309,7 @@ pub fn plan<'a>(
             .iter()
             .filter(|r| !h.files.iter().any(|f| f.path == r.path))
         {
-            let extra = match read_optional(&dir.join(&r.path))? {
+            let extra = match read_optional(&live(&r.path))? {
                 None => Extra::Gone,
                 Some(d) if r.unchanged(home, h.harness, &d, ignore)? => Extra::Unchanged(d),
                 Some(d) => Extra::Edited(d),
@@ -363,24 +363,23 @@ fn save_pending(home: &Path, plan: &Plan) -> Result<Conflicts> {
     let mut rows = Vec::new();
     for hp in &plan.harnesses {
         let h = hp.harness.harness;
-        let rel = harness_dir(h);
         let row =
             |live: String, what: String| vec![h.name().to_string(), live, "conflict".into(), what];
         for fp in hp.files.iter().filter(|f| f.op == Op::Conflict) {
             let path = &fp.file.path;
             write_atomic(
-                &pending.join(rel).join(path),
+                &pending.join(live_path(h, path)),
                 &fp.file.bytes,
                 fp.file.executable,
             )?;
-            let live = shown(rel, path);
-            let saved = format!("~/{BOOKKEEPING}/pending/{rel}/{path}");
+            let live = shown(h, path);
+            let saved = format!("~/{BOOKKEEPING}/pending/{}", live_path(h, path));
             rows.push(row(live.clone(), format!("diff -u {live} {saved}")));
         }
         for (path, extra) in &hp.extras {
             if matches!(extra, Extra::Edited(_)) {
                 rows.push(row(
-                    shown(rel, path),
+                    shown(h, path),
                     "edited, and no block produces it any more".to_string(),
                 ));
             }
@@ -441,7 +440,7 @@ pub fn render(
     }
     let mut w = Written::default();
     for hp in &plan.harnesses {
-        let rel = harness_dir(hp.harness.harness);
+        let h = hp.harness.harness;
         let changes: Vec<Change> = hp.files.iter().map(|f| f.op.change()).collect();
         // A record whose file is gone leaves the state without a row.
         let dropped: Vec<&str> = hp.extras.iter().map(|(path, _)| path.as_str()).collect();
@@ -458,12 +457,7 @@ pub fn render(
             .filter(|(_, extra)| *extra != Extra::Gone)
             .map(|(path, _)| path.as_str())
             .collect();
-        w.add(
-            hp.harness.harness,
-            |path| shown(rel, path),
-            &files,
-            &removed,
-        );
+        w.add(h, |path| shown(h, path), &files, &removed);
     }
     let mut text = serde_json::to_string_pretty(&records.document(r)).expect("serializes");
     text.push('\n');
@@ -489,11 +483,10 @@ fn report(plan: &Plan, ignore: &Ignore) -> Report {
     let mut total = 0;
     for hp in &plan.harnesses {
         let h = hp.harness.harness;
-        let rel = harness_dir(h);
         let ignore = ignore.get(h);
         let mut row = |path: &str, state: check::State, disk: &str, rendered: &str| {
-            let title = format!("{rel}/{path}");
-            rows.push(Row::new(h, shown(rel, path), &title, state, disk, rendered));
+            let title = live_path(h, path);
+            rows.push(Row::new(h, shown(h, path), &title, state, disk, rendered));
         };
         for fp in &hp.files {
             total += 1;
@@ -1042,6 +1035,57 @@ mod tests {
         assert_eq!(
             read(&t.0, ".local/state/ai-role/deployed.json"),
             deployed.to_string()
+        );
+    }
+
+    #[test]
+    fn agy_rules_are_written_checked_and_refused_in_the_config_dir() {
+        let t = TempDir::new("host-agy");
+        // What an earlier bree left in the directory agy does not read.
+        put(&t.0, ".gemini/antigravity-cli/AGENTS.md", "old\n");
+        let agy = |rules: &str| {
+            render_of(vec![(
+                Harness::Agy,
+                vec![file("AGENTS.md", rules), file("settings.json", "{}\n")],
+            )])
+        };
+        let w = written(&agy("one\n"), &t.0);
+        assert_eq!(
+            states(&w.rows),
+            [
+                ("~/.gemini/config/AGENTS.md".into(), "installed".into()),
+                (
+                    "~/.gemini/antigravity-cli/settings.json".into(),
+                    "installed".into()
+                ),
+            ]
+        );
+        assert_eq!(read(&t.0, ".gemini/config/AGENTS.md"), "one\n");
+        assert_eq!(read(&t.0, ".gemini/antigravity-cli/AGENTS.md"), "old\n");
+        assert!(
+            check(&agy("one\n"), &t.0, &no_ignore())
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+
+        put(&t.0, ".gemini/config/AGENTS.md", "mine\n");
+        let Outcome::Conflicts(c) =
+            render(&agy("two\n"), &t.0, &no_ignore(), false, false).unwrap()
+        else {
+            panic!("expected conflicts");
+        };
+        assert!(
+            c.text().starts_with(
+                "agy  ~/.gemini/config/AGENTS.md  conflict  diff -u ~/.gemini/config/AGENTS.md \
+                 ~/.local/state/bree/pending/.gemini/config/AGENTS.md\n"
+            ),
+            "{}",
+            c.text()
+        );
+        assert_eq!(
+            read(&t.0, ".local/state/bree/pending/.gemini/config/AGENTS.md"),
+            "two\n"
         );
     }
 

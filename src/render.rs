@@ -121,6 +121,17 @@ pub fn harness_dir(h: Harness) -> &'static str {
     }
 }
 
+/// Where a file of a harness lives, relative to the base directory; `path` is
+/// its path in the render and the manifest. That is the harness directory,
+/// with one exception: agy reads its global rules only from
+/// `~/.gemini/config/` (docs/design.md, "What the renderer writes").
+pub fn live_path(h: Harness, path: &str) -> String {
+    match (h, path) {
+        (Harness::Agy, "AGENTS.md") => ".gemini/config/AGENTS.md".to_string(),
+        _ => format!("{}/{path}", harness_dir(h)),
+    }
+}
+
 fn rules_file(h: Harness) -> &'static str {
     match h {
         Harness::Claude => "CLAUDE.md",
@@ -1221,19 +1232,22 @@ fn prune_empty(mut dir: &Path, stop: &Path) {
 /// Carries out what was decided for one harness under `base`: writes the
 /// files that are not current and bree's copy of every file, then removes the
 /// files `removals` names (a path in the harness directory) with their copies,
-/// and the directories that stay empty.
+/// and the directories that stay empty. A file that lives outside the harness
+/// directory (see [`live_path`]) leaves its directory in place.
 pub fn apply(base: &Path, h: &HarnessRender, changes: &[Change], removals: &[&str]) -> Result<()> {
     let dir = base.join(harness_dir(h.harness));
+    let live = |path: &str| base.join(live_path(h.harness, path));
     for (f, change) in h.files.iter().zip(changes) {
         if *change != Change::Current {
-            write_atomic(&dir.join(&f.path), &f.bytes, f.executable)?;
+            write_atomic(&live(&f.path), &f.bytes, f.executable)?;
         }
         write_atomic(&rendered_copy(base, h.harness, &f.path), &f.bytes, false)?;
     }
     let copies = bookkeeping(base).join("rendered").join(h.harness.name());
     for path in removals {
         let copy = rendered_copy(base, h.harness, path);
-        for target in [dir.join(path), copy.clone()] {
+        let target = live(path);
+        for target in [target.clone(), copy.clone()] {
             match fs::remove_file(&target) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
                     return Err(io_err(&target)(e));
@@ -1241,7 +1255,9 @@ pub fn apply(base: &Path, h: &HarnessRender, changes: &[Change], removals: &[&st
                 _ => {}
             }
         }
-        prune_empty(dir.join(path).parent().unwrap(), &dir);
+        if target.starts_with(&dir) {
+            prune_empty(target.parent().unwrap(), &dir);
+        }
         prune_empty(copy.parent().unwrap(), &copies);
     }
     Ok(())
@@ -1254,12 +1270,11 @@ pub fn apply(base: &Path, h: &HarnessRender, changes: &[Change], removals: &[&st
 pub fn write(render: &Render, base: &Path, shown: &Path) -> Result<Written> {
     let mut w = Written::default();
     for h in &render.harnesses {
-        let rel = harness_dir(h.harness);
-        let dir = base.join(rel);
+        let dir = base.join(harness_dir(h.harness));
         let old = read_manifest(&dir)?.unwrap_or_default();
         let mut changes = Vec::new();
         for f in &h.files {
-            let target = dir.join(&f.path);
+            let target = base.join(live_path(h.harness, &f.path));
             changes.push(match fs::read(&target) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Change::Installed,
                 Err(e) => return Err(io_err(&target)(e)),
@@ -1287,7 +1302,7 @@ pub fn write(render: &Render, base: &Path, shown: &Path) -> Result<Written> {
             .collect();
         w.add(
             h.harness,
-            |path| shown.join(rel).join(path).display().to_string(),
+            |path| shown.join(live_path(h.harness, path)).display().to_string(),
             &files,
             &removals,
         );
@@ -1612,6 +1627,77 @@ mod tests {
         assert_eq!(
             text(&out, Harness::Opencode, "opencode.json"),
             "{\n  \"a\": 1\n}\n"
+        );
+    }
+
+    #[test]
+    fn agy_rules_live_in_the_config_dir_and_the_rest_in_the_cli_dir() {
+        let t = TempDir::new("agy-live");
+        let r = root(
+            &t,
+            "r",
+            &[
+                ("rules/a.md", "alpha"),
+                ("commands/c.md", "cmd"),
+                ("settings/agy/s.json", r#"{"a":1}"#),
+            ],
+        );
+        let with_rules = do_render(
+            &t,
+            std::slice::from_ref(&r),
+            "harness: agy\nrules: [a]\ncommands: [c]\nsettings:\n  agy: [s]\n",
+        );
+        let base = t.0.join("out");
+        let w = write(&with_rules, &base, Path::new("OUT")).unwrap();
+        assert_eq!((w.written, w.current, w.removed), (3, 0, 0));
+        assert_eq!(
+            w.rows[0],
+            ["agy", "OUT/.gemini/config/AGENTS.md", "installed"]
+        );
+        assert_eq!(
+            w.rows[1],
+            [
+                "agy",
+                "OUT/.gemini/antigravity-cli/commands/c.md",
+                "installed"
+            ]
+        );
+        let cli = base.join(".gemini/antigravity-cli");
+        let config = base.join(".gemini/config");
+        assert_eq!(
+            fs::read_to_string(config.join("AGENTS.md")).unwrap(),
+            "alpha\n"
+        );
+        assert!(!cli.join("AGENTS.md").exists());
+        assert!(cli.join("settings.json").is_file());
+        assert!(cli.join(MANIFEST).is_file());
+        assert!(!config.join(MANIFEST).exists());
+        let w = write(&with_rules, &base, Path::new("OUT")).unwrap();
+        assert_eq!((w.written, w.current, w.removed), (0, 3, 0));
+
+        // Without the rules the file goes, and agy's own directory stays.
+        let without = do_render(&t, &[r], "harness: agy\ncommands: [c]\n");
+        let w = write(&without, &base, Path::new("OUT")).unwrap();
+        assert_eq!(w.removed, 2);
+        assert!(!config.join("AGENTS.md").exists());
+        assert!(config.is_dir(), "the config directory is agy's, not bree's");
+    }
+
+    #[test]
+    fn only_agy_rules_live_outside_the_harness_directory() {
+        assert_eq!(
+            live_path(Harness::Agy, "AGENTS.md"),
+            ".gemini/config/AGENTS.md"
+        );
+        assert_eq!(
+            live_path(Harness::Agy, "skills/s/AGENTS.md"),
+            ".gemini/antigravity-cli/skills/s/AGENTS.md"
+        );
+        assert_eq!(live_path(Harness::Pi, "AGENTS.md"), ".pi/agent/AGENTS.md");
+        assert_eq!(live_path(Harness::Claude, "CLAUDE.md"), ".claude/CLAUDE.md");
+        assert_eq!(
+            live_path(Harness::Opencode, "AGENTS.md"),
+            ".config/opencode/AGENTS.md"
         );
     }
 
