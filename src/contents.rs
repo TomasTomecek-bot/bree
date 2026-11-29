@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 
 use crate::profile::Harness;
-use crate::render::{self, Kind, Render, harness_dir};
+use crate::render::{self, Kind, Render, harness_dir, live_path};
 
 /// One row of the inventory; `file` is empty where the kind has none.
 pub struct Item {
@@ -35,12 +35,18 @@ pub struct Inventory {
 pub fn inventory(r: &Render) -> Vec<Inventory> {
     let mut out = Vec::new();
     for h in &r.harnesses {
-        // The file a kind renders to, for the kinds with one file.
+        // The file a kind renders to, for the kinds with one file. A file that
+        // lives outside the harness directory (agy's rules) shows its place
+        // in the home, since `dir` does not hold it.
         let file_of = |kind| {
-            h.files
-                .iter()
-                .find(|f| f.kind == kind)
-                .map_or(String::new(), |f| f.path.clone())
+            let Some(f) = h.files.iter().find(|f| f.kind == kind) else {
+                return String::new();
+            };
+            let live = live_path(h.harness, &f.path);
+            match live.strip_prefix(harness_dir(h.harness)) {
+                Some(_) => f.path.clone(),
+                None => format!("~/{live}"),
+            }
         };
         let items = |kind: Kind| -> Vec<Item> {
             h.used

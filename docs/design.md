@@ -714,11 +714,20 @@ container home (container target) or the host home (host target).
 
 | Source | Claude Code (`~/.claude`) | pi (`~/.pi/agent`) | opencode (`~/.config/opencode`) | agy (`~/.gemini/antigravity-cli`) |
 |---|---|---|---|---|
-| rules | `CLAUDE.md` | `AGENTS.md` | `AGENTS.md` | `AGENTS.md` |
+| rules | `CLAUDE.md` | `AGENTS.md` | `AGENTS.md` | `~/.gemini/config/AGENTS.md` |
 | skills | `skills/<skill>/` | `skills/<skill>/` | `skills/<skill>/` (opencode 2.2.6 reads both `skill/` and `skills/` in its config directory) | `skills/<skill>/` |
 | commands | `commands/<name>.md` | `prompts/<name>.md` | `command/<name>.md` | `commands/<name>.md` |
 | settings | `settings.json` | `settings.json` | `opencode.json` | `settings.json` |
 | files | `files/claude/<name>/*` as is | `files/pi/<name>/*` as is (`APPEND_SYSTEM.md`, `models.json`, `auth.json`) | `files/opencode/<name>/*` as is | `files/agy/<name>/*` as is |
+
+The rules of agy are the one file that lives outside its harness directory. agy
+1.5.19, the version the base image pins, reads its global rules from
+`~/.gemini/config/AGENTS.md` and ignores an `AGENTS.md` in
+`~/.gemini/antigravity-cli`, which holds the CLI's own settings and state. The
+manifest and the host state still record the file as `AGENTS.md` of agy, next to
+the others, and `render` and `check` show it where it lives. bree does not
+remove `~/.gemini/config` when the file goes, because agy keeps its own files
+there.
 
 For Claude Code on a pool other than `claude`, the renderer also sets
 `env.ANTHROPIC_DEFAULT_OPUS_MODEL`, `env.ANTHROPIC_DEFAULT_SONNET_MODEL` and
@@ -890,7 +899,7 @@ is captured; `--dry-run` and refused files keep it.
 
 `render --target host` applies the managed-copy rule (above, `bree render`) to
 `~/.claude`, `~/.pi/agent`, `~/.config/opencode` and
-`~/.gemini/antigravity-cli`.
+`~/.gemini/antigravity-cli` (and to agy's rules in `~/.gemini/config`).
 It decides every file
 before it writes any. A rendered file is `installed` when it is not there,
 `current` when it already is what the render would write (and executable,
