@@ -360,9 +360,10 @@ labels  match
 ### `bree export quadlet`
 
 Prints the quadlet `[Container]` section of a crew profile on stdout and exits
-0, or fails with status 2 on a profile without `command` and `state.home:
-image`. What it writes, and how that differs from `bree run`, is in "Crew
-profiles and quadlets".
+0, or fails with status 2 on a profile without `command` and
+`state.home: image`, and on a profile with a `keeper:` section, since a keeper
+that lives as long as one run does not fit a quadlet. What it writes, and how
+that differs from `bree run`, is in "Crew profiles and quadlets".
 
 ### `bree doctor`
 
@@ -1069,6 +1070,12 @@ holds a value, and a `value` key is a validation error.
 | `harness-env.<harness>` | Extra variables only when that harness runs, for providers that read their own names. |
 | `mount` | For `file`: also mount the file read-only at this container path (for example `/run/secrets/forgejo-token`), instead of or in addition to `env`. |
 | `required` | Default `true`. `false` starts the container with a warning when the source is missing. |
+| `keeper` | In a profile with a `keeper:` section: the route that gets the value, instead of `env` and `mount` (see "The keeper"). |
+
+A profile with a `keeper:` section keeps every secret out of the agent's
+container: the keeper, a second container beside it, holds the values and adds
+them to the agent's requests. Everything below this paragraph describes
+profiles without it; "The keeper" says what changes with it.
 
 Values go into podman's environment and are passed by name (`-e NAME`), so they
 never appear on the command line or in `--dry-run`. File secrets with `mount`
@@ -1138,6 +1145,569 @@ source.
 This is the first step: bree has no HTTP client and registers no run, so the
 token is the operator token. Per-run tokens, where `bree run` registers the run
 with the broker and passes its short-lived token instead, are the later step.
+
+## The keeper
+
+The keeper keeps a profile's secrets out of the agent's container. It is a
+second container beside the agent that holds the values in memory and adds
+them to the agent's requests, which arrive on Unix sockets in a directory both
+containers mount. The agent gets a socket and a placeholder where it had a
+token, so a prompt injection can use a credential only within the keeper's
+policy and only while the run lives, and cannot copy it out.
+
+One implementation has two modes with the same routes, request rules and log:
+
+- Per-run mode, `bree keeper --dir DIR`: `bree run` starts one keeper for one
+  run of a profile with a `keeper:` section. The secrets come over stdin, and
+  the keeper exits when stdin closes.
+- Service mode, `bree keeper --config FILE`: one long-lived keeper serves many
+  agents, one socket directory each, with secrets read from files and the
+  policies as data in a config file ("Service mode"). It is for agents that
+  run as services, outside `bree run`.
+
+`bree keeper` and `bree relay` are internal commands, like `bree entrypoint`.
+
+### A run with a keeper
+
+```
+bree run                                   stays the parent
+ ├─ podman run -i --rm   <run>-keeper      bree-base, `bree keeper --dir /run/keeper`
+ │      stdin: a pipe from bree, the secrets arrive on it
+ │      read-only root, no capabilities, no secret in its arguments
+ │      $XDG_RUNTIME_DIR/bree/<run>/ at /run/keeper, :z
+ └─ podman run           <run>             the agent, minus every secret
+        the same directory at /run/keeper, KEEPER_DIR=/run/keeper
+```
+
+`<run>` is the agent container's name (`bree-<profile>-<dir>-<hex>`), and the
+keeper container is `<run>-keeper`. The keeper always runs from the locally
+built `bree-base` whose `bree.exe-sha256` label matches the host binary
+(Decision 14). `bree run` builds or rebuilds that image by the label check of
+"Base image" before it starts the keeper, also when the profile's `image.ref`
+is a downstream image; with `--no-pull` it fails instead when the image is
+missing or its labels differ. The keeper's command:
+
+```
+podman run -i --rm --init
+  --name bree-work-shared-5f2c-keeper
+  --userns=keep-id:uid=1000,gid=1000
+  --read-only
+  --cap-drop=all
+  --security-opt=no-new-privileges
+  --network=pasta
+  -v /run/user/1000/bree/bree-work-shared-5f2c:/run/keeper:z
+  localhost/bree-base:0.1.0
+  bree keeper --dir /run/keeper
+```
+
+It has no `-t` and no `--leave-stdin-open`, so the end of bree's pipe reaches
+the keeper as EOF. Its network is `pasta`, or `host` when the profile's
+`container.network` is `host`, whatever the agent's network: the keeper needs
+its upstreams even when the agent has none. It keeps SELinux labels on and gets
+no state directory, no roots, no mounts and no environment of the profile.
+
+The agent's command loses every `-e` and mount of a secret, the automatic host
+logins and `container.ssh` ("Fail closed"), and gains the socket directory and
+the client variables of its routes ("Routes"), which hold socket paths, relay
+ports and placeholders and are plain `-e NAME=value`.
+
+### The socket directory
+
+The directory is `$XDG_RUNTIME_DIR/bree/<run>/`, created by `bree run` with
+mode 0700 and owned by the user who runs bree; `$XDG_RUNTIME_DIR/bree/` is
+mode 0700 too. Without `XDG_RUNTIME_DIR` a keeper profile does not run. Both
+containers mount it with `:z`, never `:Z`. With `:z` on both sides every start
+order works (keeper first, agent first, a restarted keeper); `:Z` makes the
+directory private to the last container that mounted it, and the next one
+fails with a denied `search` on the directory.
+
+Each route is one socket, `/run/keeper/<name>.sock`, where `<name>` is the
+route's socket name ("Profile format"). The keeper binds with umask 077, so a
+socket is mode 0600 from the moment it exists, and removes a stale file of the
+same name first only when `lstat` says it is a socket. Both containers run as
+the host user through `--userns=keep-id`, whatever their uid inside, so the
+host user owns the directory and every socket. Tests on an SELinux-enforcing
+host with a user whose uid is not 1000 showed that either mode alone (0700 on
+the directory, or 0600 on the socket) keeps other host users out, and that
+SELinux does not: after `:z` the directory is `container_file_t:s0`, which
+every container may use. As a second line, every HTTP socket checks the peer's
+uid with `SO_PEERCRED` and closes a connection from another uid without an
+answer. The keeper never runs as `--user N` of the default user namespace,
+which is a subuid on the host and cannot open the directory.
+
+Every HTTP socket answers `GET /keeper/health` itself, without an upstream call
+and without reading a secret, with `200`, `Content-Type: application/json`
+and the body `{"ok":true}`. It is not logged. A socket file outlives a dead
+keeper, so readiness is a successful health request, never the file's
+existence: the client of a dead keeper gets "Connection refused".
+
+A client retries a socket across a keeper restart: on `ENOENT` or
+`ECONNREFUSED` (nothing was sent) for any method, and on a connection reset
+for `GET` and `HEAD` only, with pauses of 0.1, 0.25, 0.5, 1 and then 2 seconds
+for up to 17 seconds. bree's own readiness check and `bree relay` follow this
+rule; other clients should.
+
+### The stdin protocol
+
+In per-run mode the keeper reads every route and secret from stdin, in this
+framing. Text parts are ASCII, and every newline is one LF byte.
+
+1. The first line is exactly `bree-keeper 1`. On any other first line the
+   keeper logs `keeper_protocol` with the reason `bad_version` and exits 2.
+2. Every record after it is a header line `KIND NAME LENGTH` (single spaces,
+   at most 200 bytes), then exactly `LENGTH` bytes of body, then a newline.
+   `NAME` matches `[a-z0-9-]+` and is at most 64 bytes, or is `-` where noted.
+   `LENGTH` is decimal digits with no sign and no leading zero (`0` alone is
+   allowed), at most 1048576 (1 MiB).
+3. `KIND` is one of:
+   - `route`: the body is one JSON object, the route's configuration
+     ("Profile format") with its `type`, its socket name in `name` and the
+     secret it uses in `secret` (absent for `proxy`). `NAME` equals `name`.
+   - `secret`: the body is the secret's raw value, as bree read it from its
+     source with one trailing newline dropped. `NAME` is the secret's name in
+     the profile, which an earlier `route` must name.
+   - `ready`: `NAME` is `-` and `LENGTH` is `0`. Every route must have its
+     secret by now. After `ready` the keeper creates its sockets.
+   - `refresh`: like `secret`, allowed only after `ready`. The new value
+     replaces the old one for every later upstream request; a request already
+     sent keeps the old one.
+4. The keeper logs `keeper_protocol` with the record's number and kind, never a
+   body byte, and exits 2 on: an unknown `KIND`; a header line that breaks the
+   grammar; a `LENGTH` over the limit; a body not followed by a newline; a
+   `route` after `ready`, with a name already used, or that fails validation
+   (an unknown key, a missing required key, a wrong type); a `secret` before a
+   route names it or given twice; a `refresh` before `ready` or for a secret no
+   route names; a second `ready`, or one with a route still missing its secret.
+5. EOF at any point ends the keeper: it stops accepting, removes its sockets,
+   lets requests in flight finish for up to 5 seconds and exits 0. EOF before
+   `ready` creates no socket and also exits 0. SIGTERM, SIGINT and SIGHUP do
+   the same, since podman may deliver them.
+
+bree writes the routes in the order of the profile's secrets, each `secret`
+right after the first route that names it, the `proxy` route last, then
+`ready`. One `github` route with a fake 10-byte token, `\n` standing for the
+newline byte:
+
+```
+bree-keeper 1\n
+route github 83\n
+{"type":"github","name":"github","secret":"gh","upstream":"https://api.github.com"}\n
+secret gh 10\n
+ghp_abc123\n
+ready - 0\n
+\n
+```
+
+and later, when the token's file changes:
+
+```
+refresh gh 10\n
+ghp_def456\n
+```
+
+### Routes
+
+A route is a socket with one upstream, a policy and the credential it adds.
+Every route speaks HTTP/1.1 on its socket except `ssh-agent`.
+
+| Route | Adds | Policy | Client side in the agent's container |
+|---|---|---|---|
+| `anthropic` | by `auth`: a setup token as `Authorization: Bearer` with `oauth-2025-04-20` appended to `anthropic-beta`; an API key as `X-Api-Key`; or the configured `header` plus `set-headers` | `POST /v1/messages` and `POST /v1/messages/count_tokens`, with or without a query | `ANTHROPIC_UNIX_SOCKET`, `ANTHROPIC_AUTH_TOKEN=bree-keeper`, `ENABLE_PROMPT_CACHING_1H=1` for `claude`; a relay port and a placeholder key for pi and opencode |
+| `http` | the configured `header` | `allow` and `deny` lines | the socket, or a relay port |
+| `forgejo` | `Authorization: token <secret>` | as `http`, `allow` defaults to `* /api/v1/*/**` | `FORGEJO_URL=unix:///run/keeper/<name>.sock` |
+| `github` | `Authorization: token <secret>` | as `http`, `allow` defaults to `* /**` | gh's `http_unix_socket`, `GH_TOKEN=bree-keeper` |
+| `git-http` | `Authorization: Basic` of `user` and the secret | `GET <repo>/info/refs?service=git-upload-pack` and `POST <repo>/git-upload-pack`; with `push: true` also `git-receive-pack` | a relay port and a git `insteadOf` rule |
+| `ssh-agent` | the key, in an `ssh-agent` in the keeper's container | OpenSSH's agent protocol | `SSH_AUTH_SOCK=/run/keeper/<name>.sock` |
+| `gws` | mints Google access tokens from a stored login | `GET /token` | a `gws` wrapper in `bree-base` |
+| `proxy` | nothing | `CONNECT` to `keeper.proxy.allow` | `HTTPS_PROXY` and `HTTP_PROXY` on its relay port |
+
+What every forwarding route (all but `ssh-agent`, `gws` and `proxy`) does with
+a request that passed the request rules:
+
+- It drops the client's `Host`, `Connection`, `Keep-Alive`,
+  `Proxy-Connection`, `Proxy-Authorization`, `Transfer-Encoding` (except on
+  `git-http`), `Content-Length` (recomputed), `Upgrade`, `TE`, `Trailer`,
+  `Authorization`, `Cookie`, `X-Api-Key`, `X-Run-Token` and every
+  `X-Forwarded-*` header, keeps the others, and adds its credential.
+- It sends the raw target, query included, after the upstream URL's own path
+  (an upstream of `https://h/base` and `/v1/x` go to `https://h/base/v1/x`),
+  to the upstream's host with `Host` set to it, over a new connection with
+  `Connection: close`. HTTPS checks the server against the system's CA store.
+  An `http://` upstream is allowed only on a loopback or private address.
+- It passes the response back with its status, reason and headers except
+  `Connection`, `Keep-Alive` and `Transfer-Encoding` (and `Content-Length`
+  when the upstream sent chunks), adds `Connection: close`, and streams the
+  body as it comes, ended by closing the connection. Redirects are never
+  followed: a `3xx` and its `Location` go back unchanged, and so do the
+  upstream's `4xx` and `5xx`, a `429` included.
+
+Per route:
+
+- `anthropic`: for the `claude` harness the client is Claude Code on
+  `ANTHROPIC_UNIX_SOCKET` with a placeholder token, which needs
+  `ENABLE_PROMPT_CACHING_1H=1` for the 1-hour cache and gets no rate-limit
+  events. `auth: header` sets only the header `header` names, to the secret,
+  plus the fixed values of `set-headers`: that serves an Anthropic-compatible
+  gateway that takes its own token in a custom header and a placeholder
+  `Authorization` of its own. The route replaces the client's
+  `Accept-Encoding` with `identity`, because it reads the token usage of each
+  response ("The log"). pi and opencode reach it over a relay port and send
+  `?beta=true` and an `anthropic-beta` list, which the route keeps and appends
+  to.
+- `http`: the generic route, for an API-key provider (an OpenAI-compatible
+  endpoint, a Gemini key for a gateway), jira-cli or anything with one header
+  and one upstream. The header's value is `value` with `{secret}` replaced, or
+  with `basic-user` set, `Basic` and the base64 of `<basic-user>:<secret>`.
+- `forgejo` and `github`: the `http` route with the forge's header. Their
+  `deny` lists are data in the profile; bree ships none. For `github` bree
+  writes `http_unix_socket: /run/keeper/<name>.sock` into gh's `config.yml` in
+  the state directory, keeping its other keys, before the agent starts.
+- `git-http`: `<repo>` is any path the route's `repos` patterns match. The
+  request and response bodies stream both ways, chunked included, with no size
+  limit, so a clone or push of any size passes without being held in memory.
+  `user` is the basic-auth user the forge expects with a token as password. The
+  client side is `GIT_CONFIG_COUNT`,
+  `GIT_CONFIG_KEY_<n>=url.http://127.0.0.1:<relay>/.insteadOf` and
+  `GIT_CONFIG_VALUE_<n>=<upstream>/` in the agent's environment, so no file in
+  the state directory changes.
+- `ssh-agent`: the keeper starts `ssh-agent -D -a /run/keeper/<name>.sock` in
+  its container under umask 077 and loads the secret, an OpenSSH private key
+  without a passphrase, with `ssh-add -` from a pipe, so the key is never in a
+  file. A `refresh` runs `ssh-add -D` and loads the new key. An `ssh-agent`
+  that dies is started again with the key, with a `keeper_ssh_restart` line.
+  `ssh-agent` checks its peer's uid itself. bree's readiness check for this
+  socket is an agent `REQUEST_IDENTITIES` message that gets an answer.
+- `gws`: the secret is the JSON that `gws auth export --unmasked` wrote once
+  into a 0600 file, with `client_id`, `client_secret` and `refresh_token`.
+  `GET /token` answers `200` with `{"access_token":"...","expires_in":N}` from
+  a cache, and runs the refresh grant (`grant_type=refresh_token`, with
+  `scope` when `scopes` is set) against `token-url` first when the cached token
+  has less than 5 minutes left. Google sends no new refresh token on a refresh,
+  so the keeper never writes one back, and a narrower `scope` gets a token with
+  only those scopes. Each refresh is a `keeper_token` line with its outcome.
+  The wrapper, `/usr/local/bin/gws` in `bree-base` in front of the real binary,
+  fetches a token from `/run/keeper/<name>.sock` on each call and runs gws with
+  `GOOGLE_WORKSPACE_CLI_TOKEN` set; without `KEEPER_DIR` it runs gws as it is.
+  Logins that expire are under "Logins".
+- `proxy`: "`egress: proxy`" below.
+
+### Request rules
+
+Every HTTP socket applies these rules in this order, before any route rule,
+and nothing reaches the upstream before they pass. Each refusal names a rule.
+
+1. Head: the request line and headers are parsed with `httparse`, at most
+   64 KiB and 100 headers, within 30 seconds of the connection. A parse error,
+   a head over a limit or a version other than `HTTP/1.1` or `HTTP/1.0` gets
+   `400` `bad_request`.
+2. Headers: an `Upgrade` header, or `upgrade` among the tokens of
+   `Connection`, is refused (`upgrade_header`).
+3. Method: `CONNECT` is refused on every route but `proxy` (`method_connect`).
+   Any method other than `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and
+   `OPTIONS` is refused (`method_not_allowed`).
+4. Target, on the raw bytes, first match wins:
+   - not starting with `/` (absolute form, `*`, authority form, empty):
+     `not_origin_form`;
+   - a control byte, space, `#` or `\` anywhere, query included:
+     `malformed_path`;
+   - `//` in the path: `double_slash`;
+   - in the path, case-insensitive: `%2e` is `encoded_dot`, `%2f`
+     `encoded_slash`, `%5c` `encoded_backslash`, `%00` `encoded_nul`, `%0d` or
+     `%0a` `encoded_ctl`, checked in that order;
+   - a `%` not followed by two hex digits: `malformed_path`;
+   - a path segment that is `.` or `..`: `dot_segment`.
+
+   Then the path is percent-decoded once, and the decoded path must be valid
+   UTF-8 and pass the same checks again (`%252e` decodes to `%2e`, which is
+   `encoded_dot`). Policy rules match the decoded path without the query; the
+   upstream gets the raw target unchanged.
+5. `GET /keeper/health` and `POST /keeper/run` are answered here ("The socket
+   directory", "The log"), on every HTTP route. `POST /keeper/health` is
+   refused by the route's policy like any other request.
+6. Body framing: a request with both `Content-Length` and `Transfer-Encoding`,
+   or with `Content-Length` twice even with the same value, or whose
+   `Content-Length` is not plain digits, gets `400` `bad_request`. A
+   `Transfer-Encoding` gets `411` `length_required` on every route but
+   `git-http`, which accepts exactly `chunked`, parses the chunk sizes strictly
+   and ends the connection on a malformed chunk. A missing `Content-Length` is
+   an empty body. Bodies are buffered and at most 32 MiB (`413` `too_large`,
+   checked on `Content-Length` before reading), except on `git-http`.
+7. The route's policy: `allow` and `deny` lines below, or the route's fixed
+   rule. A request no allow line matches is refused (`not_allowed`); one a
+   deny line matches is refused (`denied`).
+8. One upstream connection per client request, never reused or pooled, and one
+   request per client connection: the keeper answers with
+   `Connection: close`, so nothing a client sends can reach the upstream as a
+   second request.
+
+A policy refusal (rules 2 to 4 and 7) is `403` with
+`{"error":"refused","rule":"<rule>","detail":"<one line>"}`; the other errors
+are `{"error":"<code>","detail":"<one line>"}` with the status above. Both have
+`Content-Type: application/json` and `Connection: close`. Errors on the
+upstream side:
+
+- a secret that is missing or empty (service mode): `502`
+  `secret_unavailable`, while health stays `200`;
+- no response head within the route's `timeout` (default 120 seconds, 600 on
+  `anthropic`), counted per read: `504` `upstream_timeout`;
+- a connection refused, reset or closed before the response head:
+  `502` `upstream_error`;
+- a failure after the head was sent: the keeper closes the client's
+  connection, so the client sees a truncated body and never a complete-looking
+  one.
+
+#### Allow and deny lines
+
+A line is `METHODS PATTERN` with one space. `METHODS` is `*` (the seven methods
+of rule 3) or methods joined by `|` (`POST|PUT|PATCH|DELETE`). `PATTERN`
+starts with `/` and is split into segments at `/`: `*` matches exactly one
+segment, `**` as the last segment matches zero or more segments, and any other
+segment matches itself, case-insensitively. A request path with a trailing
+`/` matches as without it, and the query is never part of the match. In service
+mode `{agent}` in a pattern is replaced by the agent's name before matching.
+
+A request is allowed when its method and path match at least one `allow` line
+and no `deny` line; deny always wins. For example, a forge route that may do
+anything in the API except administration, token management and deleting the
+repositories of one owner:
+
+```yaml
+allow:
+  - "* /api/v1/*/**"
+deny:
+  - "* /api/v1/admin/**"
+  - "* /api/v1/users/*/tokens/**"
+  - "* /api/v1/user/applications/**"
+  - "DELETE /api/v1/repos/acme/**"
+  - "PATCH /api/v1/repos/acme/*"
+  - "POST|PUT|PATCH|DELETE /api/v1/repos/acme/*/hooks/**"
+```
+
+A line that breaks this grammar is a validation error of the profile or the
+config file.
+
+### The log
+
+The keeper writes one JSON object per line, `{"ts":"<UTC, seconds>Z",
+"event":"<name>", ...}`, on stderr in per-run mode and on stdout in service
+mode. `bree run` writes the keeper's stderr to
+`~/.local/state/bree/keeper/<run>.log` on the host, outside the agent's reach,
+and prints its last 20 lines when the keeper fails. Every line about a request
+has `agent` (the profile's name in per-run mode), `route` and `run` (the run
+tag, or `null`). The events:
+
+- `keeper_request`: every forwarded request, with `method`, `path` (decoded,
+  without the query, at most 300 characters), `status`, `bytes_in`,
+  `bytes_out` and `ms`.
+- `keeper_write`: every forwarded request whose method is not `GET` or `HEAD`,
+  with `method`, `path`, `status`, `body_bytes` and `body_sha256`, also when
+  the upstream failed (with the error's status).
+- `keeper_refusal`: every refusal, with the fields of `keeper_write`, the
+  `rule` and the raw target (at most 300 characters) as `path`.
+- `keeper_usage`: one per `200` response to `POST /v1/messages` on an
+  `anthropic` route, with `model`, `input_tokens`, `output_tokens`,
+  `cache_creation_input_tokens` and `cache_read_input_tokens`. For
+  `text/event-stream` the keeper reads the `data:` lines of `message_start`
+  (`message.usage`) and `message_delta` (`usage`), later keys replacing
+  earlier ones, and `model` from `message_start`; for `application/json` the
+  top-level `usage` and `model`. A `gzip` or
+  `deflate` body is decoded for this, up to 1 MiB; any other encoding, a
+  corrupt stream or a bad event means no usage line, and the client's bytes
+  pass unchanged either way.
+- `keeper_run`: the run tag changed, with `run` and `previous`.
+- `keeper_token`, `keeper_ssh_restart`, `keeper_ssh_reload`: the `gws` and
+  `ssh-agent` routes.
+- `keeper_connect`: every `CONNECT` on `proxy`, with `host`, `port`,
+  `address` and `status`.
+- `keeper_protocol`, `keeper_start`, `keeper_stop`: the keeper itself.
+
+The log never holds a body, a header value, a secret or key material: a write
+is logged by its size and SHA-256.
+
+A client sets the run tag with `POST /keeper/run` on any of its sockets and
+the body `{"run":"<tag>"}`, where the tag matches `[A-Za-z0-9._:-]{1,128}`, or
+`{"run":null}` to clear it. The keeper answers `200` with
+`{"ok":true,"run":<tag or null>}`, or `400` `bad_request` for a body that is
+not JSON, has no `run`, or has a `run` of another type or form. The tag holds
+for every later line of that agent, on all its routes, until the next one, and
+is lost when the keeper restarts.
+
+### Profile format
+
+A `keeper:` map turns the keeper on, and every secret then has a `keeper` map
+instead of `env` and `mount`:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `keeper.egress` | `open`, `proxy` | `open` | `proxy` runs the agent with `--network=none` ("`egress: proxy`"). |
+| `keeper.stored-logins` | list of `claude` | `[]` | Stored logins in the state directory the profile lets the harness use. |
+| `secrets.<name>.keeper.route` | route type | required unless `exception` | The route that gets the secret. |
+| `secrets.<name>.keeper.socket` | `[a-z0-9-]+` | the route type; the secret's name for `http` | Socket name, `/run/keeper/<socket>.sock`; unique in the profile. |
+| `secrets.<name>.keeper.relay` | port | none | A `127.0.0.1` port in the agent's container for this route ("The relay"); unique in the profile. Required for `git-http`. |
+| `secrets.<name>.keeper.timeout` | seconds | `120`, `600` for `anthropic` | Upstream timeout per read. |
+| `secrets.<name>.keeper.exception` | string | none | Why this secret goes into the container after all; it then takes `env` or `mount` as without a keeper, and no other `keeper` key. |
+
+The keys of each route, beside `route`, `socket`, `relay` and `timeout`
+(a key a route does not list is an error):
+
+| Route | Key | Type | Default |
+|---|---|---|---|
+| `anthropic` | `upstream` | URL | `https://api.anthropic.com` |
+| | `auth` | `setup-token`, `api-key`, `header` | `setup-token` |
+| | `header` | header name | required with `auth: header`, else not allowed |
+| | `set-headers` | map of header name to string | `{}`, only with `auth: header` |
+| `http` | `upstream` | URL | required |
+| | `header` | header name | `Authorization` |
+| | `value` | string with `{secret}` | `Bearer {secret}` |
+| | `basic-user` | string | none; instead of `value` |
+| | `allow` | list of lines | required, not empty |
+| | `deny` | list of lines | `[]` |
+| `forgejo` | `upstream` | URL | required |
+| | `allow` | list of lines | `["* /api/v1/*/**"]` |
+| | `deny` | list of lines | `[]` |
+| `github` | `upstream` | URL | `https://api.github.com` |
+| | `allow` | list of lines | `["* /**"]` |
+| | `deny` | list of lines | `[]` |
+| `git-http` | `upstream` | URL | required |
+| | `user` | string | required |
+| | `push` | bool | `false` |
+| | `repos` | list of patterns | `["/**"]` |
+| `ssh-agent` | none | | |
+| `gws` | `scopes` | list of strings | `[]`: the login's scopes |
+| | `token-url` | URL | `https://oauth2.googleapis.com/token` |
+
+A port is 1024 to 65535. A URL is `https://`, or `http://` on a loopback or
+private address, with no query, fragment or user part. A header name in
+`header` or `set-headers` may not be one the route drops. `proxy` is never a
+secret's route: bree adds it for `egress: proxy`.
+
+```yaml
+keeper:
+  egress: open
+secrets:
+  claude:
+    source: file
+    path: ~/.config/bree/claude-token     # from `claude setup-token`
+    keeper: {route: anthropic}
+  github:
+    source: file
+    path: ~/.config/bree/github-token
+    keeper: {route: github}
+  key:
+    source: file
+    path: ~/.ssh/id_ed25519
+    keeper: {route: ssh-agent}
+  corp:
+    source: env
+    var: CORP_KEY
+    env: [CORP_KEY]
+    keeper: {exception: "the corporate CLI reads it from its environment"}
+```
+
+### Fail closed
+
+A profile with a `keeper:` section keeps every secret out of the agent's
+container or says which one it lets in, and nothing falls back to a mounted
+token:
+
+- A secret with `env`, `harness-env` or `mount` and no `keeper.exception` does
+  not validate, and a secret with `keeper.route` takes none of them.
+- A `broker` secret does not validate: `anthropic` with `auth: header`
+  replaces it.
+- The automatic host logins are off: no gws login, no netrc and jira-cli
+  config, no gh config. A profile that wants one in the container mounts it in
+  `mounts`, where the profile shows it.
+- `container.ssh: ro` does not validate; `ssh-agent` replaces it.
+- `bree run` refuses a keeper profile whose state directory holds
+  `.claude/.credentials.json`, with the message of the broker check in
+  "Secrets", unless `keeper.stored-logins` lists `claude`: Claude Code prefers
+  a stored login over the placeholder and would spend outside the keeper.
+- `container.env`, `container.pass-env` and `--env` may not name a variable
+  bree sets for a route's client, nor `ANTHROPIC_API_KEY`,
+  `CLAUDE_CODE_OAUTH_TOKEN`, `GITHUB_TOKEN` or the proxy variables.
+- No agent starts before every socket has passed its readiness check, within
+  10 seconds of `ready`. On a timeout bree stops the keeper, prints the last
+  20 lines of its log and exits 1.
+- A dead keeper means a refused connection; nothing in the agent's container
+  holds a token to fall back on.
+
+`bree profile show` lists each route with its type, socket, upstream and relay
+port, and each exception with its reason. `bree run --dry-run` prints both
+podman commands, the keeper's first. `bree export quadlet` refuses a keeper
+profile.
+
+### Lifecycle
+
+For a keeper profile `bree run` stays the parent instead of `exec`ing podman:
+
+1. It validates the profile and reads every secret from its source; a missing
+   required source stops it before anything starts.
+2. It builds or checks `bree-base` for the keeper, then the agent's image.
+3. It removes every directory under `$XDG_RUNTIME_DIR/bree/` whose keeper
+   container no longer exists, then creates the run's.
+4. It starts the keeper with `podman run -i --rm` and its stdin on a pipe whose
+   only writer is bree, and writes the protocol up to `ready`.
+5. It waits for every socket's readiness, by connecting.
+6. It runs the agent's `podman run` as a child that keeps the terminal, and
+   forwards SIGINT, SIGTERM and SIGHUP to it.
+7. While the agent runs it watches each `file` secret's source and sends a
+   `refresh` when the content changes. An `env` source is read once.
+8. When the child exits, or bree gets SIGTERM or SIGHUP, it closes the pipe,
+   waits up to 10 seconds for the keeper's `podman run` (then runs
+   `podman stop` on it), removes the directory and exits with the agent's
+   status.
+
+The pipe is the keeper's lifeline. With rootless podman (`cgroupfs` and
+`systemd` cgroups, SELinux enforcing) the keeper was gone within a second after
+a SIGKILL of the parent, of its `podman run` client (conmon closes the stdin),
+or both, and after a SIGTERM or SIGHUP of the parent. A killed bree leaves the
+directory, which step 3 of the next run removes. Two runs of one profile get
+two keepers. Profiles without `keeper:` keep the `exec`.
+
+### The relay
+
+Follows in a second change of this section.
+
+### `egress: proxy`
+
+Follows in a second change of this section.
+
+### Service mode
+
+Follows in a second change of this section.
+
+### Logins
+
+Follows in a second change of this section.
+
+### What the keeper does not cover
+
+- The named exceptions: secrets marked `exception`, a login in
+  `stored-logins`, mounts the profile adds, and the gws access token, which the
+  agent holds for about an hour.
+- An injected agent can still use each route within its policy while the run
+  lives.
+- A container escape reaches the keeper's memory: both run as the same host
+  user, who held the secrets before anyway.
+- A key on a hardware token: the keeper's `ssh-agent` loads only a key it gets
+  as bytes.
+- What is inside TLS through `egress: proxy`.
+- Spend caps: the log has each response's usage, for its reader to sum.
+
+### Security
+
+What is worth protecting: every token and key a profile used to put into the
+container, the Claude setup token and forge tokens first. Untrusted input
+enters as the agent's requests on the sockets and relay ports and, with
+`egress: proxy`, as its `CONNECT` lines: the agent runs prompts from the web,
+issues and repositories, so it is the adversary. A compromised agent can use
+each route within its policy while the run lives, and can probe the request
+parser, which is where a bug would become a stolen token or a forbidden
+request; that is why the request rules refuse every ambiguous spelling and
+framing before a policy rule runs, and why one connection carries one request.
+It fails closed: a leftover `env` or `mount` secret does not validate, the host
+logins are off, no agent starts before every socket is ready, and a dead keeper
+means a refused connection, never a fallback to a token in the container.
 
 ## Base image
 
@@ -1419,8 +1989,13 @@ issue yet.
 
 ## Non-goals
 
-- Network egress filtering, a second user, or other sandboxing beyond rootless
-  podman. agentic-job's `secure-host` covers that ground for CI.
+- Egress filtering beyond what `egress: proxy` covers (see "The keeper").
+  It decides which hosts and ports an agent may open a connection to, and
+  nothing inside those connections: paths and methods inside TLS stay
+  invisible, since the keeper does not intercept TLS, and a listed host is open
+  for every request the agent sends it. A second user, or other sandboxing
+  beyond rootless podman, is not a goal either. agentic-job's `secure-host`
+  covers that ground for CI.
 - macOS, Windows and Docker. bree needs rootless podman on Linux.
 - A general templating language. Placeholders are tiers and variables only.
 - Harness login and credential management. bree passes secrets in; logging in
@@ -1470,3 +2045,18 @@ later change to one is a change to this list first.
     (`podman run --rm -v CHECKOUT:CHECKOUT:ro CREW-IMAGE bree export quadlet
     ...`), so the profile format is always that of the bree the crew image pins,
     and the server needs no bree install.
+14. The keeper always runs from the locally built `bree-base` whose
+    `bree.exe-sha256` label matches the host binary, never from the profile's
+    image, and `bree run` builds or rebuilds that image by the usual label
+    check before it starts the keeper, also for a profile with a downstream
+    image. The keeper is then always the exact binary on the host, the
+    container that holds every secret carries none of the packages a
+    downstream image adds, and there is one code path instead of two. The
+    cost is a first `bree-base` build, minutes once, on a host that only ran a
+    downstream image. The alternative was a version line in the stdin protocol
+    and the keeper run from the profile's image when its label matches.
+15. Per-run secrets reach the keeper over its stdin in a framed protocol with a
+    version line ("The keeper", "The stdin protocol"), not in its environment,
+    on its command line or in a mounted file, so no secret shows in
+    `podman inspect`, and the pipe's end is the keeper's lifeline: when it
+    closes, the keeper exits.
