@@ -1421,9 +1421,9 @@ and nothing reaches the upstream before they pass. Each refusal names a rule.
    UTF-8 and pass the same checks again (`%252e` decodes to `%2e`, which is
    `encoded_dot`). Policy rules match the decoded path without the query; the
    upstream gets the raw target unchanged.
-5. `GET /keeper/health` and `POST /keeper/run` are answered here ("The socket
-   directory", "The log"), on every HTTP route. `POST /keeper/health` is
-   refused by the route's policy like any other request.
+5. `GET /keeper/health` is answered here, and `POST /keeper/run` after step 6
+   only with a `Content-Length` of at most 4 KiB, else `400` ("The log"), on
+   every HTTP route. `POST /keeper/health` is refused by the route's policy.
 6. Body framing: a request with both `Content-Length` and `Transfer-Encoding`,
    or with `Content-Length` twice even with the same value, or whose
    `Content-Length` is not plain digits, gets `400` `bad_request`. A
@@ -1577,9 +1577,9 @@ The keys of each route, beside `route`, `socket`, `relay` and `timeout`
 | | `token-url` | URL | `https://oauth2.googleapis.com/token` |
 
 A port is 1024 to 65535. A URL is `https://`, or `http://` on a loopback or
-private address, with no query, fragment or user part. A header name in
-`header` or `set-headers` may not be one the route drops. `proxy` is never a
-secret's route: bree adds it for `egress: proxy`.
+private address, with no query, fragment or user part. Of the dropped headers,
+`header` and `set-headers` may name only `Authorization`, `Cookie` and
+`X-Api-Key`. bree adds `proxy` for `egress: proxy`; it is no secret's route.
 
 ```yaml
 keeper:
