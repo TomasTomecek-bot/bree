@@ -1417,10 +1417,10 @@ and nothing reaches the upstream before they pass. Each refusal names a rule.
    - a `%` not followed by two hex digits: `malformed_path`;
    - a path segment that is `.` or `..`: `dot_segment`.
 
-   Then the path is percent-decoded once, and the decoded path must be valid
-   UTF-8 and pass the same checks again (`%252e` decodes to `%2e`, which is
-   `encoded_dot`). Policy rules match the decoded path without the query; the
-   upstream gets the raw target unchanged.
+   Then the path is percent-decoded once; the decoded path must be valid UTF-8
+   without a control byte, `\`, `//`, `%2e`, `%2f` or dot segment (named as
+   above). Policy rules match it without the query; the upstream gets the raw
+   target unchanged.
 5. `GET /keeper/health` is answered here, and `POST /keeper/run` after step 6
    only with a `Content-Length` of at most 4 KiB, else `400` ("The log"), on
    every HTTP route. `POST /keeper/health` is refused by the route's policy.
@@ -1578,8 +1578,8 @@ The keys of each route, beside `route`, `socket`, `relay` and `timeout`
 
 A port is 1024 to 65535. A URL is `https://`, or `http://` on a loopback or
 private address, with no query, fragment or user part. Of the dropped headers,
-`header` and `set-headers` may name only `Authorization`, `Cookie` and
-`X-Api-Key`. bree adds `proxy` for `egress: proxy`; it is no secret's route.
+`header` and `set-headers` may name only `Authorization`, `Cookie`, `X-Api-Key`
+and `X-Run-Token`. `proxy` is bree's for `egress: proxy`, no secret's route.
 
 ```yaml
 keeper:
@@ -1643,8 +1643,8 @@ For a keeper profile `bree run` stays the parent instead of `exec`ing podman:
 1. It validates the profile and reads every secret from its source; a missing
    required source stops it before anything starts.
 2. It builds or checks `bree-base` for the keeper, then the agent's image.
-3. It removes every directory under `$XDG_RUNTIME_DIR/bree/` whose keeper
-   container no longer exists, then creates the run's.
+3. Under a `flock` on `bree/.lock` it creates the run's directory, `flock`ed
+   until exit, and removes others it can lock whose keeper container is gone.
 4. It starts the keeper with `podman run -i --rm` and its stdin on a pipe whose
    only writer is bree, and writes the protocol up to `ready`.
 5. It waits for every socket's readiness, by connecting.
@@ -1660,9 +1660,9 @@ For a keeper profile `bree run` stays the parent instead of `exec`ing podman:
 The pipe is the keeper's lifeline. With rootless podman (`cgroupfs` and
 `systemd` cgroups, SELinux enforcing) the keeper was gone within a second after
 a SIGKILL of the parent, of its `podman run` client (conmon closes the stdin),
-or both, and after a SIGTERM or SIGHUP of the parent. A killed bree leaves the
-directory, which step 3 of the next run removes. Two runs of one profile get
-two keepers. Profiles without `keeper:` keep the `exec`.
+or both, and after a SIGTERM or SIGHUP of the parent. The kernel drops a killed
+bree's lock, and step 3 of the next run removes its directory. Two runs of one
+profile get two keepers. Profiles without `keeper:` keep the `exec`.
 
 ### The relay
 
