@@ -1595,7 +1595,8 @@ The keys of each route, beside `route`, `socket`, `relay` and `timeout`
 | `gws` | `scopes` | list of strings | `[]`: the login's scopes |
 | | `token-url` | URL | `https://oauth2.googleapis.com/token` |
 
-A port is 1024 to 65535. A URL is `https://`, or `http://` on a loopback or
+A relay port is 1024 to 65535, and a port in `keeper.proxy.allow[].ports` is
+1 to 65535. A URL is `https://`, or `http://` on a loopback or
 private address, with no query, fragment or user part. Of the dropped headers,
 `header` and `set-headers` may name only `Authorization`, `Cookie`, `X-Api-Key`
 and `X-Run-Token`. `proxy` is bree's for `egress: proxy`, no secret's route.
@@ -1802,10 +1803,17 @@ needs a restart.
 ### Logins
 
 - Claude Code on a setup token behind a placeholder: tested with a stand-in of
-  the `anthropic` route against a fake upstream, where the CLI sent its
-  requests to the socket. An interactive session on a real setup token (what
-  `/status`, `/usage` and `/model` show, prompt caching after an idle pause)
-  is not verified yet.
+  the `anthropic` route, first against a fake upstream and then in an
+  interactive session on a real setup token. The session ran a tool call, and
+  every request was a `200`. A prompt sent after four idle minutes read about
+  20k tokens from the cache, so the one-hour prompt cache works through the
+  route. `/status` shows the placeholder `Auth token` and the base URL, with
+  no account, and remote managed settings and organization policy are "not
+  fetched". `/usage` shows only the session's cost and tokens: the plan limit
+  bars come from the account, so a session behind the keeper cannot show them.
+  `/model` lists the same models as a normal login, with per-token prices and
+  no "More models" row. `/login` is not available, which is the intent. Only
+  Haiku and Sonnet were called; other models behind the route are untested.
 - gws on a real login: an access token alone in `GOOGLE_WORKSPACE_CLI_TOKEN`
   works with no login in the container, a refresh brings no new refresh token,
   and a refresh can ask for fewer scopes. An OAuth client whose consent screen
