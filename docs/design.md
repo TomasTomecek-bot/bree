@@ -387,9 +387,10 @@ It renders every harness of the profile into `$HOME`, the same write as
 `render --target container` on the host, prints one summary line on stderr (the
 file list too with `-v`), and sets `CLAUDE_CONFIG_DIR` to `~/.claude` for the
 command unless it is already set. A render error exits 2 and starts nothing.
-Without a command it only renders. Until the carry-over of "Container target" is
-implemented, it overwrites every rendered file a session changed, settings
-included, without saving it aside.
+Without a command it only renders. In a keeper run, `--relay PORT=NAME` starts
+the relay before the command ("The relay"). Until the carry-over of "Container
+target" is implemented, it overwrites every rendered file a session changed,
+settings included, without saving it aside.
 
 ### `bree completions bash|zsh|fish`
 
@@ -1215,6 +1216,7 @@ ports and placeholders and are plain `-e NAME=value`:
   -v /run/user/1000/bree/bree-work-shared-5f2c:/run/keeper:z
   -e KEEPER_DIR=/run/keeper
   -e ANTHROPIC_UNIX_SOCKET=/run/keeper/anthropic.sock
+  -e ANTHROPIC_BASE_URL=http://keeper
   -e ANTHROPIC_AUTH_TOKEN=bree-keeper
   -e ENABLE_PROMPT_CACHING_1H=1
 ```
@@ -1320,14 +1322,14 @@ Every route speaks HTTP/1.1 on its socket except `ssh-agent`.
 
 | Route | Adds | Policy | Client side in the agent's container |
 |---|---|---|---|
-| `anthropic` | by `auth`: a setup token as `Authorization: Bearer` with `oauth-2025-04-20` appended to `anthropic-beta`; an API key as `X-Api-Key`; or the configured `header` plus `set-headers` | `POST /v1/messages` and `POST /v1/messages/count_tokens`, with or without a query | `ANTHROPIC_UNIX_SOCKET`, `ANTHROPIC_AUTH_TOKEN=bree-keeper`, `ENABLE_PROMPT_CACHING_1H=1` for `claude`; a relay port and a placeholder key for pi and opencode |
+| `anthropic` | by `auth`: a setup token as `Authorization: Bearer` with `oauth-2025-04-20` appended to `anthropic-beta`; an API key as `X-Api-Key`; or the configured `header` plus `set-headers` | `POST /v1/messages` and `POST /v1/messages/count_tokens`, with or without a query | `ANTHROPIC_UNIX_SOCKET`, `ANTHROPIC_BASE_URL=http://keeper`, `ANTHROPIC_AUTH_TOKEN=bree-keeper`, `ENABLE_PROMPT_CACHING_1H=1` for `claude`; a relay port and a placeholder key for pi and opencode |
 | `http` | the configured `header` | `allow` and `deny` lines | the socket, or a relay port |
 | `forgejo` | `Authorization: token <secret>` | as `http`, `allow` defaults to `* /api/v1/*/**` | `FORGEJO_URL=unix:///run/keeper/<name>.sock` |
 | `github` | `Authorization: token <secret>` | as `http`, `allow` defaults to `* /**` | gh's `http_unix_socket`, `GH_TOKEN=bree-keeper` |
 | `git-http` | `Authorization: Basic` of `user` and the secret | `GET <repo>/info/refs?service=git-upload-pack` and `POST <repo>/git-upload-pack`; with `push: true` also `git-receive-pack` | a relay port and a git `insteadOf` rule |
 | `ssh-agent` | the key, in an `ssh-agent` in the keeper's container | OpenSSH's agent protocol | `SSH_AUTH_SOCK=/run/keeper/<name>.sock` |
 | `gws` | mints Google access tokens from a stored login | `GET /token` | a `gws` wrapper in `bree-base` |
-| `proxy` | nothing | `CONNECT` to `keeper.proxy.allow` | `HTTPS_PROXY` and `HTTP_PROXY` on its relay port |
+| `proxy` | nothing | `CONNECT` to `keeper.proxy.allow` | `HTTPS_PROXY` and `HTTP_PROXY` on its relay port, `NODE_USE_ENV_PROXY=1` |
 
 What every forwarding route (all but `ssh-agent`, `gws` and `proxy`) does with
 a request that passed the request rules:
@@ -1352,9 +1354,13 @@ a request that passed the request rules:
 Per route:
 
 - `anthropic`: for the `claude` harness the client is Claude Code on
-  `ANTHROPIC_UNIX_SOCKET` with a placeholder token, which needs
-  `ENABLE_PROMPT_CACHING_1H=1` for the 1-hour cache and gets no rate-limit
-  events. `auth: header` sets only the header `header` names, to the secret,
+  `ANTHROPIC_UNIX_SOCKET` with a placeholder token. It also needs
+  `ANTHROPIC_BASE_URL=http://keeper`: without it Claude Code speaks TLS for
+  `api.anthropic.com` on the socket, or goes to the proxy when the proxy
+  variables are set, and never gets an answer. The host name in it means
+  nothing, since the route sets `Host` itself. `ENABLE_PROMPT_CACHING_1H=1`
+  turns on the 1-hour cache, and such a session gets no rate-limit events.
+  `auth: header` sets only the header `header` names, to the secret,
   plus the fixed values of `set-headers`: that serves an Anthropic-compatible
   gateway that takes its own token in a custom header and a placeholder
   `Authorization` of its own. The route replaces the client's
@@ -1411,9 +1417,16 @@ and nothing reaches the upstream before they pass. Each refusal names a rule.
 2. Headers: an `Upgrade` header, or `upgrade` among the tokens of
    `Connection`, is refused (`upgrade_header`).
 3. Method: `CONNECT` is refused on every route but `proxy` (`method_connect`).
-   Any method other than `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and
-   `OPTIONS` is refused (`method_not_allowed`).
-4. Target, on the raw bytes, first match wins:
+   Of the other methods only `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and
+   `OPTIONS` pass (`method_not_allowed`). `proxy` takes only `CONNECT`
+   and the two requests of step 5 and refuses the rest (`connect_only`), a
+   client's plain `http://` request included, with a detail that says that only
+   `https://` goes through the proxy.
+4. Target, on the raw bytes. A `CONNECT` on `proxy` must have `host:port`: a
+   host of letters, digits, `-`, `_` and `.`, or an IPv6 address in brackets,
+   and a port of 1 to 65535 in plain digits. Anything else is
+   `malformed_authority`, and the rest of this step does not apply to it. For
+   every other request, first match wins:
    - not starting with `/` (absolute form, `*`, authority form, empty):
      `not_origin_form`;
    - a control byte, space, `#` or `\` anywhere, query included:
@@ -1439,14 +1452,16 @@ and nothing reaches the upstream before they pass. Each refusal names a rule.
    `git-http`, which accepts exactly `chunked`, parses the chunk sizes strictly
    and ends the connection on a malformed chunk. A missing `Content-Length` is
    an empty body. Bodies are buffered and at most 32 MiB (`413` `too_large`,
-   checked on `Content-Length` before reading), except on `git-http`.
+   checked on `Content-Length` before reading), except on `git-http`. A
+   `CONNECT` with a `Transfer-Encoding`, or a `Content-Length` other than `0`,
+   gets `400` `bad_request`; bytes after its head belong to the tunnel.
 7. The route's policy: `allow` and `deny` lines below, or the route's fixed
    rule. A request no allow line matches is refused (`not_allowed`); one a
    deny line matches is refused (`denied`).
 8. One upstream connection per client request, never reused or pooled, and one
    request per client connection: the keeper answers with
    `Connection: close`, so nothing a client sends can reach the upstream as a
-   second request.
+   second request. A `CONNECT` tunnel is the one request of its connection.
 
 A policy refusal (rules 2 to 4 and 7) is `403` with
 `{"error":"refused","rule":"<rule>","detail":"<one line>"}`; the other errors
@@ -1463,6 +1478,18 @@ upstream side:
 - a failure after the head was sent: the keeper closes the client's
   connection, so the client sees a truncated body and never a complete-looking
   one.
+
+Two limits hold for each agent over all its HTTP sockets together: 64 open
+client connections, and 64 MiB of request bodies held in memory at once. Service
+mode can change them ("Service mode"); per-run mode uses these values. A
+connection over the first limit gets `503` `too_many_connections` before
+anything is read from it, and a body that does not fit under the second gets
+`503` `too_many_bytes` before it is read. A body must arrive within 60 seconds
+of its head, else the answer is `408` `body_timeout`; on `git-http`, which holds
+no body in memory, each read has the route's `timeout` instead. All three are
+`keeper_refusal` lines, with `null` for what was not read. An `ssh-agent` socket
+is outside the limits: every agent has an `ssh-agent` process of its own, so
+filling it blocks only that agent.
 
 #### Allow and deny lines
 
@@ -1523,10 +1550,13 @@ tag, or `null`). The events:
   corrupt stream or a bad event means no usage line, and the client's bytes
   pass unchanged either way.
 - `keeper_run`: the run tag changed, with `run` and `previous`.
-- `keeper_token`, `keeper_ssh_restart`, `keeper_ssh_reload`: the `gws` and
-  `ssh-agent` routes.
-- `keeper_connect`: every `CONNECT` on `proxy`, with `host`, `port`,
-  `address` and `status`.
+- `keeper_token`, `keeper_ssh_restart`, `keeper_ssh_reload`,
+  `keeper_ssh_error`: the `gws` and `ssh-agent` routes.
+- `keeper_connect`: every `CONNECT` on `proxy`, instead of `keeper_request` and
+  `keeper_write`, with `host`, `port`, `address` (the one it connected to, or
+  `null`), `status`, `bytes_up` (from the agent), `bytes_down` and `ms`. It is
+  written when the tunnel ends, or at once when none was opened, and is the only
+  trace of how much left through a tunnel.
 - `keeper_protocol`, `keeper_start`, `keeper_stop`: the keeper itself.
 - In service mode also `keeper_heartbeat` (`sockets`, `ssh_agents`,
   `ssh_agents_expected`, every `heartbeat_interval`), `keeper_probe` (each
@@ -1559,7 +1589,7 @@ instead of `env` and `mount`:
 | `keeper.proxy.allow` | list of maps | required with `egress: proxy` | Hosts the agent may reach; only with `egress: proxy`. |
 | `keeper.proxy.allow[].host` | string | required | A host name, `*.` and a domain, or an IP address. |
 | `keeper.proxy.allow[].ports` | list of ports | `[443]` | Ports allowed for the host. |
-| `keeper.proxy.allow[].private` | bool | `false` | Let the host resolve to a private address. |
+| `keeper.proxy.allow[].private` | bool | `false` | Let the host resolve to an RFC 1918, `fc00::/7` or `100.64.0.0/10` address too. |
 | `secrets.<name>.keeper.route` | route type | required unless `exception` | The route that gets the secret. |
 | `secrets.<name>.keeper.socket` | `[a-z0-9-]+` | the route type; the secret's name for `http` | Socket name, `/run/keeper/<socket>.sock`; unique in the profile. |
 | `secrets.<name>.keeper.relay` | port | none | A `127.0.0.1` port in the agent's container for this route ("The relay"); unique in the profile. Required for `git-http`. |
@@ -1628,7 +1658,10 @@ secrets:
       route: http
       upstream: https://jira.example.com
       basic-user: alice@example.com
-      allow: ["GET /rest/api/2/**", "GET /rest/agile/1.0/**"]
+      allow:
+        - "GET /rest/api/2/**"
+        - "GET /rest/api/3/**"        # jira-cli searches Jira Cloud here
+        - "GET /rest/agile/1.0/**"
       relay: 18082
   key:
     source: file
@@ -1662,6 +1695,14 @@ token:
 - `container.env`, `container.pass-env` and `--env` may not name a variable
   bree sets for a route's client, nor `ANTHROPIC_API_KEY`,
   `CLAUDE_CODE_OAUTH_TOKEN`, `GITHUB_TOKEN` or the proxy variables.
+- A relay port with `container.network: host` does not validate, unless
+  `egress: proxy` gives the agent no network anyway. The relay would listen on
+  the host's own `127.0.0.1`, where any local user could use the credential (the
+  keeper's uid check sees only the relay), and two runs would want the same
+  port. `git-http` needs a relay, so such a profile cannot have it.
+- A relay port, the one of `egress: proxy` included, does not validate in a
+  profile with `command`: the entry point starts the relay, and `command`
+  replaces the entry point.
 - No agent starts before every socket has passed its readiness check, within
   10 seconds of `ready`. On a timeout bree stops the keeper, prints the last
   20 lines of its log and exits 1.
@@ -1705,12 +1746,28 @@ profile get two keepers. Profiles without `keeper:` keep the `exec`.
 
 git over HTTP, jira-cli, pi, opencode and agy's gateway mode cannot talk to a
 Unix socket. For them a route has a `relay` port, and `bree entrypoint` starts
-`bree relay` in the agent's container before it execs the harness. `bree relay`
-(std only) listens on `127.0.0.1:<port>` for each route with a relay and copies
-the bytes of every connection both ways to `/run/keeper/<name>.sock`, one
-socket connection per TCP connection, streamed responses untouched. `bree run`
-passes the ports as `BREE_KEEPER_RELAYS=<port>=<name>,...`. The relay is the
-one process the entry point leaves behind, and it ends with the container.
+`bree relay <port>=<name>...` in the agent's container before it execs the
+harness. `bree relay` (std only) listens on `127.0.0.1:<port>` for each route
+with a relay and copies the bytes of every connection both ways to
+`/run/keeper/<name>.sock`, one socket connection per TCP connection, streamed
+responses untouched. When one side ends its stream, the relay passes that on as
+a half-close and copies the other way until that side ends too.
+
+The relay runs in a session of its own, so it has its own process group and no
+controlling terminal, with `/dev/null` as stdin, stdout and stderr. In the
+harness's process group it would not last: one Ctrl-C at the prompt of a `shell`
+run kills it while the shell lives on. The entry point execs the harness only
+when the relay listens on every port. A port it cannot bind is an error (exit
+2), and no harness starts. The relay is the one process the entry point leaves
+behind, and it ends with the container.
+
+`bree run` passes the ports as arguments, `bree entrypoint --relay
+<port>=<name>... -- <command>`, and not in a variable, because the entry point
+is the image's `bree`, which in a downstream image can be older than the host's.
+A `bree` that does not know `--relay` stops with a usage error (exit 2) and
+starts no harness. It would ignore a variable it does not know, and the harness
+would run without its relay. The way out is to rebuild the downstream image on a
+current `bree-base`.
 
 Tested in a container with `--network=none` and a relay to a Unix socket:
 jira-cli 1.7.0 with basic and bearer auth, pi and opencode with Anthropic and
@@ -1720,29 +1777,54 @@ address, which the route replaces. opencode needs the model named in its
 config, since it has no catalog offline. A nested container reaches the relay
 when it shares the outer network namespace, which is `bree-base`'s default, and
 not on a network of its own. A relay port is open to every process in the
-agent's container, nested ones included, which is no wider than the socket.
+agent's container, nested ones included. That is no wider than the socket as
+long as the container has a network namespace of its own, so on the host's
+network a relay does not validate ("Fail closed").
 
 ### `egress: proxy`
 
 With `keeper.egress: proxy` the agent runs with `--network=none`, and its only
 ways out are the keeper's sockets. bree adds the `proxy` route with its relay
 port and sets `HTTPS_PROXY`, `HTTP_PROXY`, `https_proxy` and `http_proxy` to
-`http://127.0.0.1:<port>` and `NO_PROXY` to `127.0.0.1,localhost`.
+`http://127.0.0.1:<port>`, `NO_PROXY` to `127.0.0.1,localhost`, and
+`NODE_USE_ENV_PROXY` to `1`, without which node's `fetch` ignores the others.
 
-The `proxy` route accepts only `CONNECT host:port` in authority form. The host
+git over HTTPS, curl and node's `fetch` then use the proxy, and a client that
+ignores these variables has no way out. Two kinds of traffic do not pass: a
+plain `http://` URL (`connect_only`), and ssh, which does not read them. The
+`ssh-agent` route still signs, but git over SSH does not reach its server, so a
+profile with `egress: proxy` needs `git-http` for its private repositories.
+
+The `proxy` route accepts only `CONNECT host:port` ("Request rules"). The host
 must match a rule of `keeper.proxy.allow`: a name exactly (without case), `*.`
 and a domain for any name below that domain (not the domain itself), or a
 literal address as written; and the port must be in the rule's `ports`. The
-keeper then resolves the name itself, checks each address, and connects to the
-first address that passes, exactly that one: it never resolves again, so a
-record that changes after the check cannot move the connection. The check
-refuses loopback, private (RFC 1918, `fc00::/7`), link-local, shared
-(`100.64.0.0/10`), unspecified, multicast, broadcast and documentation
-addresses, and IPv4-mapped forms of them, unless the rule has `private: true`.
-On success the keeper answers `200 Connection established` and copies bytes
-both ways until a side closes; a refusal is `403` with the rule `connect_host`,
-`connect_port` or `connect_address`. Every `CONNECT` is a `keeper_connect`
-line.
+keeper then resolves the name itself, once, and checks each address, a literal
+one too. An address passes only when it is globally reachable unicast: for
+IPv4, outside every range that the IANA special-purpose registry marks as not
+globally reachable and outside multicast; for IPv6, in `2000::/3` and outside
+the special-purpose ranges there. So loopback, private, link-local, shared,
+unspecified, broadcast, documentation and reserved addresses are all refused. An
+IPv4-mapped or NAT64 (`64:ff9b::/96`) address is checked as the IPv4 address in
+it. A rule with `private: true` lets three more ranges pass, RFC 1918,
+`fc00::/7` and shared (`100.64.0.0/10`), for a forge or a model server on the
+local network. Loopback and link-local are refused for it too, so a listed name
+that starts to resolve to `127.0.0.1` does not reach a service on the host's
+loopback, also when the keeper is on the host's network. A refusal is `403` with
+the rule `connect_host`, `connect_port` or, when no address passes,
+`connect_address`.
+
+The keeper connects to the addresses that passed, in the resolver's order, until
+one accepts, with at most 15 seconds for each and 30 seconds for the lookup and
+all attempts together. It never resolves again, so a record that changes after
+the check cannot move the connection. A failed lookup, or no address that
+accepts, is `502` `upstream_error`; running out of the 30 seconds, or every
+attempt timing out, is `504` `upstream_timeout`. On success the keeper answers
+`200 Connection established` and copies bytes both ways until both sides are
+done: when one ends its stream, the keeper passes that on as a half-close and
+keeps copying the other way, so a client that finishes sending first still gets
+the whole answer. A tunnel without a byte in either direction for 10 minutes is
+closed. Every `CONNECT` is a `keeper_connect` line.
 
 This decides which hosts the agent reaches, not what it sends them: the keeper
 does not intercept TLS, so paths and methods inside a connection stay
@@ -1752,9 +1834,9 @@ invisible ("Non-goals"). The credential routes work as with `egress: open`.
 
 `bree keeper --config FILE` serves many agents with the same routes, request
 rules and log, reads no stdin, holds no profile and starts no agent. Whoever
-runs it mounts each agent's socket directory at `/run/keeper` in that agent's
-container with `:z`. The config file is JSON, read once at start; a change
-needs a restart.
+runs it mounts `<sockets_dir>/<agent>/` at `/run/keeper` in that agent's
+container with `:z`, and never `sockets_dir` itself ("Security"). The config
+file is JSON, read once at start; a change needs a restart.
 
 ```json
 {
@@ -1763,6 +1845,8 @@ needs a restart.
   "heartbeat_interval": 30,
   "probe_interval": 30,
   "stats_interval": 60,
+  "max_connections": 64,
+  "max_buffered_bytes": 67108864,
   "agents": {
     "alice": {
       "forgejo": {"type": "forgejo", "secret": "{agent}/forgejo-token",
@@ -1778,13 +1862,24 @@ needs a restart.
 }
 ```
 
-- `agents` is required; `{}` runs with no socket. An agent's name matches
-  `[a-z0-9][a-z0-9_-]*`; each key under it is a socket name, and its value a
-  route object as in the stdin protocol without `name`, with `secret` a file
-  path relative
-  to `secrets_dir` (or absolute) instead of a secret's name, and one more key,
-  `concurrency`: at most that many requests of the route upstream at once, the
-  rest waiting (default: no limit).
+- Only `agents` is required; `{}` runs with no socket. The other top-level keys
+  default to the values above. An unknown key at any level is an error, and so
+  is a wrong type.
+- An agent's name matches `[a-z0-9][a-z0-9_-]*`; each key under it is a socket
+  name, and its value a route object as in the stdin protocol without `name`.
+  `type` and `secret` are required, and `secret` is a file path relative to
+  `secrets_dir` (or absolute) instead of a secret's name. The route's own keys
+  and `timeout` are required or have defaults as in "Profile format". One more
+  key, `concurrency`, lets at most that many requests of the route upstream at
+  once, the rest waiting (default: no limit).
+- The type `proxy` and the key `relay` are errors here: they need the agent's
+  container started without a network or with a relay in it, and this mode
+  starts no agent. An agent whose client needs a port runs
+  `bree relay <port>=<name>` itself.
+- `max_connections` and `max_buffered_bytes` are the two limits per agent of
+  "Request rules". Without them one agent could take the keeper down for all.
+  The keeper's own memory limit has to hold `max_buffered_bytes` for every agent
+  at once.
 - `{agent}` in `secret` and in `allow` and `deny` lines is replaced by the
   agent's name, so one policy serves every agent and an agent can only reach
   its own paths.
@@ -1793,9 +1888,12 @@ needs a restart.
 - A secret file is read on the first request that needs it and again whenever
   its `(mtime, size, inode)` changes, checked on each request, so an atomic
   rename rotates it without a restart. A missing or empty file fails only the
-  requests that need it (`502` `secret_unavailable`). An `ssh-agent` key file
-  is checked every `probe_interval` and reloaded with `ssh-add -D` and
-  `ssh-add -` (`keeper_ssh_reload`).
+  requests that need it (`502` `secret_unavailable`).
+- An `ssh-agent` key file is checked every `probe_interval` and reloaded with
+  `ssh-add -D` and `ssh-add -` (`keeper_ssh_reload`). When the file is missing,
+  empty or no usable key, at start or later, the keeper still starts and runs:
+  that `ssh-agent` holds no key, a `keeper_ssh_error` line says why, and the
+  next check tries again.
 - The run tag is per agent, shared by all its routes.
 - SIGTERM and SIGINT stop it with exit 0. An invalid config exits 2 before any
   socket exists.
@@ -1805,14 +1903,14 @@ needs a restart.
 - Claude Code on a setup token behind a placeholder: tested with a stand-in of
   the `anthropic` route, first against a fake upstream and then in an
   interactive session on a real setup token. The session ran a tool call, and
-  every request was a `200`. A prompt sent after four idle minutes read about
-  20k tokens from the cache, so the one-hour prompt cache works through the
-  route. `/status` shows the placeholder `Auth token` and the base URL, with
-  no account, and remote managed settings and organization policy are "not
-  fetched". `/usage` shows only the session's cost and tokens: the plan limit
-  bars come from the account, so a session behind the keeper cannot show them.
-  `/model` lists the same models as a normal login, with per-token prices and
-  no "More models" row. `/login` is not available, which is the intent. Only
+  every request was a `200`. One request wrote 19,662 tokens to the
+  one-hour cache and the next ones read them back, so the one-hour prompt cache
+  works through the route. `/status` shows the placeholder `Auth token` and the
+  base URL, with no account, and remote managed settings and organization policy
+  are "not fetched". `/usage` shows only the session's cost and tokens: the plan
+  limit bars come from the account, so a session behind the keeper cannot show
+  them. `/model` lists the same models as a normal login, with per-token prices
+  and no "More models" row. `/login` is not available, which is the intent. Only
   Haiku and Sonnet were called; other models behind the route are untested.
 - gws on a real login: an access token alone in `GOOGLE_WORKSPACE_CLI_TOKEN`
   works with no login in the container, a refresh brings no new refresh token,
@@ -1857,6 +1955,18 @@ framing before a policy rule runs, and why one connection carries one request.
 It fails closed: a leftover `env` or `mount` secret does not validate, the host
 logins are off, no agent starts before every socket is ready, and a dead keeper
 means a refused connection, never a fallback to a token in the container.
+
+In service mode one process holds the secrets of every agent. All agents run as
+the same host user, so the uid check cannot tell them apart: an agent is whoever
+can open the sockets in `<sockets_dir>/<agent>/`, and the mount is the only
+thing that separates one agent from another. An agent's container gets only its
+own directory, never `sockets_dir`, which would give it every agent's
+credentials, and never `secrets_dir`. A compromised agent can try to take the
+keeper down for the others, which the limits per agent are for ("Request
+rules"). A bug in the request parser would expose the secrets of all agents and
+not of one run, which is the price of one long-lived process. It fails closed
+too: a config with an unknown key, type or route stops the keeper before any
+socket exists, and a missing secret fails only the requests that need it.
 
 ## Base image
 
