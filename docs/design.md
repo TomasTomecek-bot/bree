@@ -1447,14 +1447,15 @@ and nothing reaches the upstream before they pass. Each refusal names a rule.
    every HTTP route. `POST /keeper/health` is refused by the route's policy.
 6. Body framing: a request with both `Content-Length` and `Transfer-Encoding`,
    or with `Content-Length` twice even with the same value, or whose
-   `Content-Length` is not plain digits, gets `400` `bad_request`. A
-   `Transfer-Encoding` gets `411` `length_required` on every route but
-   `git-http`, which accepts exactly `chunked`, parses the chunk sizes strictly
-   and ends the connection on a malformed chunk. A missing `Content-Length` is
-   an empty body. Bodies are buffered and at most 32 MiB (`413` `too_large`,
-   checked on `Content-Length` before reading), except on `git-http`. A
-   `CONNECT` with a `Transfer-Encoding`, or a `Content-Length` other than `0`,
-   gets `400` `bad_request`; bytes after its head belong to the tunnel.
+   `Content-Length` is not plain digits, gets `400` `bad_request`. So does a
+   `CONNECT` with a `Transfer-Encoding`, or with a `Content-Length` other than
+   `0`; bytes after its head belong to the tunnel, and the rest of this step
+   does not apply to it. For every other request, a `Transfer-Encoding` gets
+   `411` `length_required` on every route but `git-http`, which accepts exactly
+   `chunked`, parses the chunk sizes strictly and ends the connection on a
+   malformed chunk. A missing `Content-Length` is an empty body. Bodies are
+   buffered and at most 32 MiB (`413` `too_large`, checked on `Content-Length`
+   before reading), except on `git-http`.
 7. The route's policy: `allow` and `deny` lines below, or the route's fixed
    rule. A request no allow line matches is refused (`not_allowed`); one a
    deny line matches is refused (`denied`).
@@ -1487,9 +1488,11 @@ anything is read from it, and a body that does not fit under the second gets
 `503` `too_many_bytes` before it is read. A body must arrive within 60 seconds
 of its head, else the answer is `408` `body_timeout`; on `git-http`, which holds
 no body in memory, each read has the route's `timeout` instead. All three are
-`keeper_refusal` lines, with `null` for what was not read. An `ssh-agent` socket
-is outside the limits: every agent has an `ssh-agent` process of its own, so
-filling it blocks only that agent.
+`keeper_refusal` lines, with `null` for what was not read. The keeper's own
+health requests (`keeper_probe`) count as connections and get no way around the
+first limit: while an agent is at it, its probes fail with `503`, as its clients
+do. An `ssh-agent` socket is outside the limits: every agent has an `ssh-agent`
+process of its own, so filling it blocks only that agent.
 
 #### Allow and deny lines
 
@@ -1560,7 +1563,9 @@ tag, or `null`). The events:
 - `keeper_protocol`, `keeper_start`, `keeper_stop`: the keeper itself.
 - In service mode also `keeper_heartbeat` (`sockets`, `ssh_agents`,
   `ssh_agents_expected`, every `heartbeat_interval`), `keeper_probe` (each
-  socket's own health, `ok` and `errno` on failure, every `probe_interval`) and
+  socket's own health, every `probe_interval`: `ok`, and on failure `status` for
+  an answer other than `200`, such as the `503` of an agent at its connection
+  limit, or `errno` when no answer came) and
   `keeper_stats` (per agent and route: `requests`, `s2xx` to `s5xx`,
   `refusals`, `upstream_errors`, `max_latency_ms`, `max_queue_wait_ms`,
   `open_connections`, every `stats_interval` and at exit).
