@@ -223,7 +223,7 @@ impl TryFrom<String> for Upstream {
 }
 
 /// The host of `host[:port]` or `[v6][:port]`, without the brackets.
-fn host_of(authority: &str) -> Option<&str> {
+pub fn host_of(authority: &str) -> Option<&str> {
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
         let (host, port) = rest.split_once(']')?;
         host.parse::<Ipv6Addr>().ok()?;

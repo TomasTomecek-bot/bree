@@ -1,10 +1,14 @@
 //! `bree keeper --dir DIR` through the built binary: records on stdin, the log
-//! on stderr, and the exit status.
+//! on stderr, the sockets' files, the signals and the exit status.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Command, Output, Stdio};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const CONFIG: &str = "bree-keeper 1\n\
     route github 47\n\
@@ -14,9 +18,34 @@ const CONFIG: &str = "bree-keeper 1\n\
     ready - 0\n\
     \n";
 
-fn keeper(dir: &str) -> Command {
+/// An empty directory, removed on drop.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Dir {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let (pid, n) = (std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let dir = std::env::temp_dir().join(format!("bree-keeper-bin-{pid}-{n}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        Dir(dir)
+    }
+
+    fn is_empty(&self) -> bool {
+        std::fs::read_dir(&self.0).unwrap().next().is_none()
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn keeper(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_bree"));
-    cmd.args(["keeper", "--dir", dir])
+    cmd.args(["keeper", "--dir"])
+        .arg(dir)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -26,15 +55,38 @@ fn keeper(dir: &str) -> Command {
 
 /// Runs the keeper on `input` and closes its stdin.
 fn run(input: &str) -> Output {
-    let dir = std::env::temp_dir();
-    let mut child = keeper(dir.to_str().unwrap()).spawn().unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
+    let dir = Dir::new();
+    let mut child = keeper(&dir.0).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(dir.is_empty(), "a socket is left");
+    output
+}
+
+/// A keeper on `CONFIG` that has logged its first line.
+fn started(dir: &Dir) -> (Child, BufReader<std::process::ChildStderr>) {
+    let mut child = keeper(&dir.0).spawn().unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let stdin = child.stdin.as_mut().unwrap();
+    stdin.write_all(CONFIG.as_bytes()).unwrap();
+    let mut first = String::new();
+    stderr.read_line(&mut first).unwrap();
+    let want = json!({"event": "keeper_start", "routes": ["github"]});
+    assert_eq!(log(&first), [want]);
+    (child, stderr)
+}
+
+/// The status of a health request on the `github` socket.
+fn health(dir: &Dir) -> String {
+    let mut stream = UnixStream::connect(dir.0.join("github.sock")).unwrap();
+    stream
+        .write_all(b"GET /keeper/health HTTP/1.1\r\n\r\n")
         .unwrap();
-    child.wait_with_output().unwrap()
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer
 }
 
 /// The log's lines without `ts`, whose form is checked here.
@@ -54,27 +106,73 @@ fn stderr(o: &Output) -> String {
 }
 
 #[test]
-fn it_starts_on_ready_and_stops_when_stdin_closes() {
-    let mut child = keeper("/").spawn().unwrap();
+fn it_serves_from_ready_until_stdin_closes() {
+    let dir = Dir::new();
+    let (mut child, mut stderr) = started(&dir);
+    let socket = dir.0.join("github.sock").symlink_metadata().unwrap();
+    assert!(socket.file_type().is_socket());
+    assert_eq!(socket.permissions().mode() & 0o7777, 0o600);
+    assert!(health(&dir).ends_with("\r\n\r\n{\"ok\":true}"));
     let mut stdin = child.stdin.take().unwrap();
-    let mut log_lines = BufReader::new(child.stderr.take().unwrap());
-    stdin.write_all(CONFIG.as_bytes()).unwrap();
-    let mut first = String::new();
-    log_lines.read_line(&mut first).unwrap();
-    assert_eq!(
-        log(&first),
-        [serde_json::json!({"event": "keeper_start", "routes": ["github"]})]
-    );
     stdin.write_all(b"refresh gh 10\nghp_def456\n").unwrap();
-    assert!(child.try_wait().unwrap().is_none(), "it runs until EOF");
+    assert!(health(&dir).starts_with("HTTP/1.1 200 "));
     drop(stdin);
     let mut rest = String::new();
-    log_lines.read_to_string(&mut rest).unwrap();
+    stderr.read_to_string(&mut rest).unwrap();
     assert_eq!(
         log(&rest),
-        [serde_json::json!({"event": "keeper_stop", "reason": "eof"})]
+        [json!({"event": "keeper_stop", "reason": "eof"})]
     );
     assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert!(dir.is_empty());
+}
+
+#[test]
+fn a_signal_ends_it_like_eof() {
+    for signal in ["TERM", "INT", "HUP"] {
+        let dir = Dir::new();
+        let (mut child, mut stderr) = started(&dir);
+        let kill = format!("kill -s {signal} {}", child.id());
+        let status = Command::new("sh").args(["-c", &kill]).status();
+        assert!(status.unwrap().success());
+        let mut rest = String::new();
+        stderr.read_to_string(&mut rest).unwrap();
+        assert_eq!(
+            log(&rest),
+            [json!({"event": "keeper_stop", "reason": "signal"})],
+            "{signal}"
+        );
+        assert_eq!(child.wait().unwrap().code(), Some(0), "{signal}");
+        assert!(dir.is_empty(), "{signal}");
+    }
+}
+
+/// `SIGKILL` leaves the socket behind, and the next keeper replaces it.
+#[test]
+fn a_killed_keepers_socket_is_replaced() {
+    let dir = Dir::new();
+    let (mut child, _stderr) = started(&dir);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!dir.is_empty());
+    let (mut child, _stderr) = started(&dir);
+    assert!(health(&dir).starts_with("HTTP/1.1 200 "));
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn a_socket_it_cannot_bind_is_an_error() {
+    let dir = Dir::new();
+    std::fs::write(dir.0.join("github.sock"), "a file").unwrap();
+    let mut child = keeper(&dir.0).spawn().unwrap();
+    let stdin = child.stdin.as_mut().unwrap();
+    stdin.write_all(CONFIG.as_bytes()).unwrap();
+    // It ends by itself: stdin is still open.
+    assert_eq!(child.wait().unwrap().code(), Some(2));
+    let mut text = String::new();
+    child.stderr.unwrap().read_to_string(&mut text).unwrap();
+    assert!(text.starts_with("bree: keeper: ") && text.contains("github.sock"));
 }
 
 #[test]
@@ -125,7 +223,7 @@ fn a_broken_protocol_exits_2_and_logs_no_input() {
         let o = run(&input);
         let text = stderr(&o);
         assert_eq!(o.status.code(), Some(2), "{input}: {text}");
-        let want = serde_json::json!({
+        let want = json!({
             "event": "keeper_protocol", "reason": reason, "record": record, "kind": kind,
         });
         assert_eq!(log(&text).last(), Some(&want), "{input}");
@@ -136,7 +234,7 @@ fn a_broken_protocol_exits_2_and_logs_no_input() {
 
 #[test]
 fn the_directory_must_exist() {
-    let o = keeper("/nonexistent").output().unwrap();
+    let o = keeper(Path::new("/nonexistent")).output().unwrap();
     assert_eq!(o.status.code(), Some(2));
     assert_eq!(
         stderr(&o),
