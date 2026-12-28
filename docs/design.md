@@ -1560,7 +1560,8 @@ tag, or `null`). The events:
   `null`), `status`, `bytes_up` (from the agent), `bytes_down` and `ms`. It is
   written when the tunnel ends, or at once when none was opened, and is the only
   trace of how much left through a tunnel.
-- `keeper_protocol`, `keeper_start`, `keeper_stop`: the keeper itself.
+- `keeper_protocol` (`reason`, `record` and `kind`), `keeper_start` (`routes`,
+  their names) and `keeper_stop` (`reason`): the keeper itself.
 - In service mode also `keeper_heartbeat` (`sockets`, `ssh_agents`,
   `ssh_agents_expected`, every `heartbeat_interval`), `keeper_probe` (each
   socket's own health, every `probe_interval`: `ok`, and on failure `status` for

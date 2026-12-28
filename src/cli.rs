@@ -9,7 +9,8 @@ pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("BREE_CO
 
 const INTERNAL_HELP: &str = "\
 Internal commands:
-  entrypoint  The base image's entry point: render the profile, then exec the command";
+  entrypoint  The base image's entry point: render the profile, then exec the command
+  keeper      The process that holds a run's secrets and adds them to the agent's requests";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -78,6 +79,9 @@ pub enum Command {
     /// The base image's entry point: render the profile, then exec the command
     #[command(hide = true)]
     Entrypoint(EntrypointArgs),
+    /// The process that holds a run's secrets and adds them to the agent's requests
+    #[command(hide = true)]
+    Keeper(KeeperArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -270,6 +274,13 @@ pub struct EntrypointArgs {
     pub command: Vec<String>,
 }
 
+#[derive(Debug, Args)]
+pub struct KeeperArgs {
+    /// Directory for the routes' sockets
+    #[arg(long, value_name = "DIR")]
+    pub dir: PathBuf,
+}
+
 impl Command {
     /// The command's name as typed, for messages.
     pub fn name(&self) -> &'static str {
@@ -289,6 +300,7 @@ impl Command {
             Command::Doctor => "doctor",
             Command::Completions(_) => "completions",
             Command::Entrypoint(_) => "entrypoint",
+            Command::Keeper(_) => "keeper",
         }
     }
 }
