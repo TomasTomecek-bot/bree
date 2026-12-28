@@ -8,6 +8,7 @@ mod error;
 mod export;
 mod host;
 mod image;
+mod keeper;
 mod profile;
 mod render;
 mod role;
@@ -48,6 +49,7 @@ fn main() -> ExitCode {
         Command::Image(ImageCommand::Status) => image_status_command(&cli.global),
         Command::Export(ExportCommand::Quadlet) => export_quadlet_command(&cli.global),
         Command::Entrypoint(args) => entrypoint_command(&cli.global, args),
+        Command::Keeper(args) => keeper::run(&args.dir),
         other => {
             eprintln!("bree: {}: not implemented", other.name());
             return ExitCode::from(EXIT_USAGE);
