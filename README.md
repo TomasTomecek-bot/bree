@@ -144,6 +144,12 @@ Walters](https://github.com/cgwalters):
   which runs agents as CI jobs and keeps provider keys off the agent's machine
   behind a credential broker. bree has a `broker` secret source for it.
 
+That broker is built on [Praxis](https://github.com/praxis-proxy/praxis). bree's
+own credential keeper, which is designed and not usable yet, is not: it tells
+agents apart by Unix socket, needs path rules that are safe for a forge API, and
+has to stay a small part of one binary. The full reasoning is decision 16 in
+[docs/design.md](docs/design.md), "Decisions".
+
 ## Building the RPM
 
 `bree.spec` builds offline from the vendored crates, so mock needs no network

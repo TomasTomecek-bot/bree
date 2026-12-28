@@ -2325,3 +2325,26 @@ later change to one is a change to this list first.
     on its command line or in a mounted file, so no secret shows in
     `podman inspect`, and the pipe's end is the keeper's lifeline: when it
     closes, the keeper exits.
+16. The keeper is bree's own code, not
+    [Praxis](https://github.com/praxis-proxy/praxis), the proxy that
+    agentic-job's credential broker is built on. As of Praxis 0.9.0-beta
+    (`ed90532`, December 2026):
+    - It listens for requests on TCP only. The keeper identifies an agent by the
+      Unix socket its request arrives on, so the agent holds no token.
+    - It matches the raw request path, and its hardening guide warns against
+      path rules in front of an upstream that normalizes paths. The keeper's
+      allow and deny lines for a forge API need such rules, so it refuses
+      ambiguous spellings before it checks them ("Request rules").
+    - It has no ssh-agent, so the `ssh-agent` route would need code of ours
+      anyway.
+    - Linking it in would bring a lock file of over 600 packages and Rust 1.92,
+      where bree builds with 1.85 as an offline RPM.
+
+    Using it only for `egress: proxy` was the other option. Its `CONNECT` proxy
+    is an experimental build feature that is off by default, so bree would have
+    to build and ship a second image for a small part of the keeper. The cost of
+    this decision is that bree owns a proxy and its request handling, which are
+    security-critical, and has no spend cap, only a usage line per model
+    response in the log. A Praxis-based broker can still be the upstream of an
+    `anthropic` route. To revisit if Praxis gains Unix socket listeners and
+    matches normalized paths.
