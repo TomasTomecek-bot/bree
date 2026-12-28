@@ -10,9 +10,13 @@ build = "build.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+httparse = { version = "1.10.1", default-features = false }
+libc = "0.2.192"
+rustls-native-certs = "0.8.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha1 = "0.11.0"
 sha2 = "0.11.0"
 similar = "3.2.1"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 yaml-rust2 = "0.10"
