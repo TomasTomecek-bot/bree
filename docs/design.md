@@ -1232,7 +1232,7 @@ directory private to the last container that mounted it, and the next one
 fails with a denied `search` on the directory.
 
 Each route is one socket, `/run/keeper/<name>.sock`, where `<name>` is the
-route's socket name ("Profile format"). The keeper binds with umask 077, so a
+route's socket name ("Profile format"). The keeper binds with umask 0177, so a
 socket is mode 0600 from the moment it exists, and removes a stale file of the
 same name first only when `lstat` says it is a socket. Both containers run as
 the host user through `--userns=keep-id`, whatever their uid inside, so the

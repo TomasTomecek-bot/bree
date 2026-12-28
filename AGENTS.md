@@ -51,8 +51,8 @@ two: say which, do not quietly pick.
 - `src/entrypoint.rs`: `bree entrypoint`, the image's entry point: finds the
   roots under `/run/bree/roots/`, then execs the command after `main` rendered
   into the home.
-- `src/keeper/`: `bree keeper`: the stdin protocol, the route configuration and
-  the log. Its unit tests are in `src/keeper/tests/`.
+- `src/keeper/`: `bree keeper`: the stdin protocol, the routes, the sockets, the
+  request rules and the log. Its unit tests are in `src/keeper/tests/`.
 - `src/error.rs`: the error type of the configuration and run code.
 - `build.rs`: puts the commit into `bree --version` (`BREE_COMMIT` overrides it,
   for builds outside a git checkout).
