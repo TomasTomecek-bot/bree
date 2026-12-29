@@ -7,6 +7,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -116,6 +118,106 @@ fn it_serves_from_ready_until_stdin_closes() {
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(b"refresh gh 10\nghp_def456\n").unwrap();
     assert!(health(&dir).starts_with("HTTP/1.1 200 "));
+    drop(stdin);
+    let mut rest = String::new();
+    stderr.read_to_string(&mut rest).unwrap();
+    assert_eq!(
+        log(&rest),
+        [json!({"event": "keeper_stop", "reason": "eof"})]
+    );
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert!(dir.is_empty());
+}
+
+#[test]
+fn http_route_uses_live_secrets_from_stdin() {
+    let dir = Dir::new();
+    let route = r#"{"type":"http","name":"api","secret":"tok","upstream":"https://h.example","allow":["GET /v1/**"],"deny":["* /v1/admin/**"]}"#;
+    let config = format!(
+        "bree-keeper 1\nroute api {}\n{route}\nsecret tok 3\nval\nready - 0\n\n",
+        route.len()
+    );
+    let mut child = keeper(&dir.0).spawn().unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(config.as_bytes()).unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stderr.read_line(&mut line).unwrap();
+    assert_eq!(
+        log(&line),
+        [json!({"event": "keeper_start", "routes": ["api"]})]
+    );
+
+    let mut ask = |req: &str| -> (String, Value, Value) {
+        let mut stream = UnixStream::connect(dir.0.join("api.sock")).unwrap();
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").expect(&raw);
+        let status_line = head.lines().next().unwrap().to_string();
+        let body: Value = serde_json::from_str(body).unwrap();
+        let mut log_line = String::new();
+        stderr.read_line(&mut log_line).unwrap();
+        (status_line, body, log(&log_line).pop().unwrap())
+    };
+
+    // Initial secret from stdin is available immediately at ready, and policy applies.
+    let (status, body, entry) = ask("GET /v1/admin/x HTTP/1.1\r\n\r\n");
+    assert_eq!(status, "HTTP/1.1 403 Forbidden");
+    assert_eq!(body["rule"], "denied");
+    assert_eq!(
+        (&entry["status"], &entry["rule"]),
+        (&json!(403), &json!("denied"))
+    );
+
+    let (status, body, _) = ask("GET /v1/items HTTP/1.1\r\n\r\n");
+    assert_eq!(status, "HTTP/1.1 403 Forbidden");
+    assert_eq!(body["detail"], "this route does not forward yet");
+
+    // Clearing the secret via stdin refresh yields 502 secret_unavailable.
+    stdin.write_all(b"refresh tok 0\n\n").unwrap();
+    stdin.flush().unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let (status, body, entry) = loop {
+        let reply = ask("GET /v1/items HTTP/1.1\r\n\r\n");
+        if reply.0 == "HTTP/1.1 502 Bad Gateway" {
+            break reply;
+        }
+        assert!(
+            Instant::now() < end,
+            "refresh to empty secret did not reach server: {reply:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+    assert_eq!(
+        body,
+        json!({"error": "secret_unavailable", "detail": "the secret is unavailable"})
+    );
+    assert_eq!(
+        (&entry["status"], &entry["rule"]),
+        (&json!(502), &json!("secret_unavailable"))
+    );
+
+    // Restoring the secret via stdin refresh clears the 502.
+    stdin.write_all(b"refresh tok 3\nnew\n").unwrap();
+    stdin.flush().unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let (status, body, _) = loop {
+        let reply = ask("GET /v1/items HTTP/1.1\r\n\r\n");
+        if reply.0 == "HTTP/1.1 403 Forbidden" {
+            break reply;
+        }
+        assert!(
+            Instant::now() < end,
+            "refresh to non-empty secret did not reach server: {reply:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(status, "HTTP/1.1 403 Forbidden");
+    assert_eq!(body["detail"], "this route does not forward yet");
+
     drop(stdin);
     let mut rest = String::new();
     stderr.read_to_string(&mut rest).unwrap();
