@@ -434,3 +434,52 @@ fn allow_and_deny_lines() {
         assert!(e.contains(want), "{text}: {e}");
     }
 }
+
+#[test]
+fn policy_patterns_and_deny_precedence() {
+    let pat = |p: &str| Pattern::try_from(p.to_string()).unwrap();
+    assert!(pat("/").matches("/"));
+    assert!(!pat("/").matches("/a"));
+    assert!(pat("/**").matches("/"));
+    assert!(pat("/**").matches("/a/b/c"));
+    assert!(!pat("/*").matches("/"));
+    assert!(pat("/*").matches("/a"));
+    assert!(pat("/*").matches("/a/"));
+    assert!(!pat("/*").matches("/a/b"));
+    assert!(pat("/api/v1/*/**").matches("/api/v1/repos"));
+    assert!(pat("/api/v1/*/**").matches("/API/V1/Repos/"));
+    assert!(pat("/api/v1/*/**").matches("/api/v1/repos/acme/hooks"));
+    assert!(!pat("/api/v1/*/**").matches("/api/v1"));
+
+    let line = |l: &str| Line::try_from(l.to_string()).unwrap();
+    let allow = vec![line("GET|POST /api/v1/*/**")];
+    let deny = vec![
+        line("* /api/v1/admin/**"),
+        line("POST /api/v1/repos/acme/*"),
+    ];
+    assert_eq!(check_policy(&allow, &deny, "GET", "/api/v1/repos"), Ok(()));
+    assert_eq!(
+        check_policy(&allow, &deny, "POST", "/api/v1/repos/"),
+        Ok(())
+    );
+    assert_eq!(
+        check_policy(&allow, &deny, "DELETE", "/api/v1/repos"),
+        Err("not_allowed")
+    );
+    assert_eq!(
+        check_policy(&allow, &deny, "GET", "/other"),
+        Err("not_allowed")
+    );
+    assert_eq!(
+        check_policy(&allow, &deny, "GET", "/api/v1/ADMIN/users"),
+        Err("denied")
+    );
+    assert_eq!(
+        check_policy(&allow, &deny, "POST", "/api/v1/repos/Acme/one/"),
+        Err("denied")
+    );
+    assert_eq!(
+        check_policy(&allow, &deny, "GET", "/api/v1/repos/Acme/one"),
+        Ok(())
+    );
+}

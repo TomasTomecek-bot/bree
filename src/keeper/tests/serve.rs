@@ -51,7 +51,7 @@ impl Keeper {
         let route = |r: &str| Route::from_json(serde_json::from_str(r).unwrap()).unwrap();
         let routes = [PLAIN, GIT, PROXY].map(route).to_vec();
         let log = Log(Mutex::new(Box::new(self.log.clone())));
-        Server::start(&self.dir, routes, Arc::new(log))
+        Server::start(&self.dir, routes, Secrets::default(), Arc::new(log))
     }
 
     fn connect(&self, name: &str) -> UnixStream {
@@ -447,4 +447,50 @@ fn stop_does_not_wait_longer_than_the_grace() {
 fn the_peer_is_checked_by_its_uid() {
     let (a, _b) = UnixStream::pair().unwrap();
     assert!(is_own(&a));
+}
+
+#[test]
+fn http_route_enforces_policy_and_checks_live_secret() {
+    let dir = std::env::temp_dir().join(format!("bree-keeper-pol-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let route = Route::from_json(
+        serde_json::from_str(
+            r#"{"type":"http","name":"api","secret":"tok","upstream":"https://h.example","allow":["GET /v1/**"],"deny":["* /v1/admin/**"]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let secrets: Secrets = Arc::default();
+    let log = Sink::default();
+    let server = Server::start(
+        &dir,
+        vec![route],
+        Arc::clone(&secrets),
+        Arc::new(Log(Mutex::new(Box::new(log)))),
+    )
+    .unwrap();
+    let ask = |req: &str| {
+        let mut s = UnixStream::connect(dir.join("api.sock")).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        answer(&mut s)
+    };
+    let (st, body) = ask("POST /v1/items HTTP/1.1\r\n\r\n");
+    assert_eq!((st, &body["rule"]), (403, &"not_allowed".into()));
+    assert_eq!(body["detail"], "not allowed by route policy");
+    let (st, body) = ask("GET /v1/ADMIN/x HTTP/1.1\r\n\r\n");
+    assert_eq!((st, &body["rule"]), (403, &"denied".into()));
+    let (st, body) = ask("GET /v1/items HTTP/1.1\r\n\r\n");
+    assert_eq!((st, &body["error"]), (502, &"secret_unavailable".into()));
+    secrets
+        .write()
+        .unwrap()
+        .insert("tok".into(), b"val".to_vec());
+    let (st, body) = ask("GET /v1/items HTTP/1.1\r\n\r\n");
+    assert_eq!(
+        (st, &body["detail"]),
+        (403, &"this route does not forward yet".into())
+    );
+    server.stop(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(&dir);
 }

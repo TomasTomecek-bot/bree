@@ -1,6 +1,6 @@
 //! `bree keeper` (docs/design.md, "The keeper"): the process that holds a run's
-//! secrets outside the agent's container. This is per-run mode with its sockets
-//! and the request rules; no route forwards a request yet.
+//! secrets outside the agent's container. This is per-run mode with its
+//! sockets, the request rules and route policies; no route forwards yet.
 
 mod log;
 mod protocol;
@@ -8,10 +8,11 @@ mod request;
 mod route;
 mod serve;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -22,6 +23,9 @@ use log::Log;
 use protocol::{Session, Stop};
 use route::Route;
 use serve::Server;
+
+/// Live secret values in memory, updated by `refresh` records on stdin.
+pub type Secrets = Arc<RwLock<BTreeMap<String, Vec<u8>>>>;
 
 enum Event {
     /// `ready`: every route and secret is there.
@@ -38,19 +42,26 @@ pub fn run(dir: &Path) -> Result<ExitCode> {
         return Err(Error::new(format!("keeper: {dir} is not a directory")));
     }
     let log = Arc::new(Log(Mutex::new(Box::new(io::stderr()))));
+    let secrets: Secrets = Arc::default();
     // A socket gets mode 0777 without these bits, so 0600.
     // SAFETY: umask cannot fail, and no other thread runs yet.
     unsafe { libc::umask(0o177) };
     let (events, received) = mpsc::channel();
     // The signals first: the threads after it inherit the blocked mask.
     watch_signals(events.clone());
-    thread::spawn(move || read_stdin(&events));
+    let shared = Arc::clone(&secrets);
+    thread::spawn(move || read_stdin(&events, &shared));
     let mut server = None;
     loop {
         match received.recv().expect("the signal thread is there") {
             Event::Ready(routes) => {
                 let names: Vec<_> = routes.iter().map(|r| r.name.clone()).collect();
-                server = Some(Server::start(dir, routes, Arc::clone(&log))?);
+                server = Some(Server::start(
+                    dir,
+                    routes,
+                    Arc::clone(&secrets),
+                    Arc::clone(&log),
+                )?);
                 log.event("keeper_start", json!({"routes": names}));
             }
             Event::End(event, fields, status) => {
@@ -64,14 +75,18 @@ pub fn run(dir: &Path) -> Result<ExitCode> {
     }
 }
 
-fn read_stdin(events: &mpsc::Sender<Event>) {
+fn read_stdin(events: &mpsc::Sender<Event>, secrets: &Secrets) {
     let mut session = Session::new(io::stdin().lock());
     let mut result = session.read_config();
     if result.is_ok() {
+        sync_secrets(secrets, &session.secrets);
         let _ = events.send(Event::Ready(session.routes.clone()));
     }
     while result.is_ok() {
         result = session.read_record();
+        if result.is_ok() {
+            sync_secrets(secrets, &session.secrets);
+        }
     }
     let _ = events.send(if let Err(Stop::Bad(reason)) = result {
         let fields = json!({"reason": reason, "record": session.record, "kind": session.kind});
@@ -79,6 +94,15 @@ fn read_stdin(events: &mpsc::Sender<Event>) {
     } else {
         stopped("eof")
     });
+}
+
+fn sync_secrets(shared: &Secrets, source: &BTreeMap<String, Option<Vec<u8>>>) {
+    let mut map = shared.write().unwrap_or_else(PoisonError::into_inner);
+    map.extend(
+        source
+            .iter()
+            .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v))),
+    );
 }
 
 fn stopped(reason: &str) -> Event {
