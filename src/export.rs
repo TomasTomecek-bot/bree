@@ -96,6 +96,11 @@ fn word(arg: &str) -> String {
 /// newline.
 pub fn quadlet(profile: &Profile, env: &Env) -> Result<String> {
     let name = &profile.name;
+    if profile.keeper.is_some() {
+        return Err(Error::new(format!(
+            "export quadlet: profile {name} has a keeper section, which cannot be exported as a quadlet"
+        )));
+    }
     let Some(command) = &profile.command else {
         return Err(Error::new(format!(
             "export quadlet: profile {name} starts a harness; only a profile with command and state.home: image can be exported"
@@ -403,6 +408,7 @@ mod tests {
             mount: None,
             required: true,
             tilde: false,
+            keeper: None,
         });
         let msg = quadlet(&p, &e).unwrap_err().0;
         assert!(msg.contains("secret b has source broker"), "{msg}");

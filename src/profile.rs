@@ -2,14 +2,16 @@
 //! validation. A profile file is read through the strict YAML loader into raw
 //! types, then validated and filled with defaults into [`Profile`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::config::{Env, expand_tilde, normalize};
 use crate::error::{Error, Result};
+use crate::keeper::route::{HostRule, Kind, Route};
 use crate::yaml::{self, Ordered, Spanned};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -327,6 +329,107 @@ fn yes() -> bool {
     true
 }
 
+/// Deserializes a present key's value as `Some(T)`, refusing `null` (which
+/// `Option<T>` would turn into `None` and silently treat as absent).
+fn non_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// `keeper.egress`: `open` (default) or `proxy` (the agent runs with
+/// `--network=none`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Egress {
+    #[default]
+    Open,
+    Proxy,
+}
+
+impl Egress {
+    pub fn name(self) -> &'static str {
+        match self {
+            Egress::Open => "open",
+            Egress::Proxy => "proxy",
+        }
+    }
+}
+
+/// `keeper.stored-logins` entry: stored logins in the state directory the
+/// profile permits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoredLogin {
+    Claude,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RawKeeper {
+    #[serde(default)]
+    egress: Egress,
+    #[serde(default)]
+    stored_logins: Vec<StoredLogin>,
+    #[serde(default, deserialize_with = "non_null")]
+    proxy: Option<Spanned<RawKeeperProxy>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RawKeeperProxy {
+    #[serde(default, deserialize_with = "non_null")]
+    relay: Option<u16>,
+    #[serde(default, deserialize_with = "non_null")]
+    allow: Option<Vec<HostRule>>,
+}
+
+/// Raw `secrets.<name>.keeper` map. Typed fields (`relay`, `timeout`, `route`,
+/// `socket`, `exception`) are read with their real types directly from the
+/// YAML deserializer so plain integers are not turned into strings; the
+/// route-specific keys stay in `extra` for [`Route::from_json`].
+#[derive(Debug, Default)]
+struct RawSecretKeeper {
+    route: Option<String>,
+    socket: Option<String>,
+    relay: Option<u16>,
+    timeout: Option<u32>,
+    exception: Option<String>,
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for RawSecretKeeper {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Vis;
+        impl<'de> Visitor<'de> for Vis {
+            type Value = RawSecretKeeper;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a mapping")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = RawSecretKeeper::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "route" => out.route = Some(map.next_value()?),
+                        "socket" => out.socket = Some(map.next_value()?),
+                        "relay" => out.relay = Some(map.next_value()?),
+                        "timeout" => out.timeout = Some(map.next_value()?),
+                        "exception" => out.exception = Some(map.next_value()?),
+                        _ => {
+                            out.extra.insert(key, map.next_value()?);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_map(Vis)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct RawSecret {
@@ -343,6 +446,8 @@ struct RawSecret {
     mount: Option<String>,
     #[serde(default = "yes")]
     required: bool,
+    #[serde(default, deserialize_with = "non_null")]
+    keeper: Option<Spanned<RawSecretKeeper>>,
     // Only here to give a specific error; see validation.
     value: Option<IgnoredAny>,
 }
@@ -382,6 +487,8 @@ struct RawProfile {
     mounts: Vec<Spanned<RawMount>>,
     #[serde(default)]
     secrets: Ordered<Spanned<RawSecret>>,
+    #[serde(default, deserialize_with = "non_null")]
+    keeper: Option<Spanned<RawKeeper>>,
 }
 
 /// What a profile mount mounts.
@@ -434,6 +541,54 @@ pub const BROKER_RESERVED_ENV: [&str; 5] = [
     "CLAUDE_CODE_OAUTH_TOKEN",
 ];
 
+/// Variables that `container.env`, `container.pass-env` and `--env` may not
+/// set in any keeper profile (docs/design.md, "Fail closed").
+const KEEPER_RESERVED_ENV: [&str; 19] = [
+    "KEEPER_DIR",
+    "ANTHROPIC_UNIX_SOCKET",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ENABLE_PROMPT_CACHING_1H",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "FORGEJO_URL",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "SSH_AUTH_SOCK",
+    "GIT_CONFIG_COUNT",
+    "NODE_USE_ENV_PROXY",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+];
+
+/// Whether `name` is reserved by the keeper in `container.env`,
+/// `container.pass-env` and `--env`.
+pub fn is_keeper_reserved_env(name: &str) -> bool {
+    KEEPER_RESERVED_ENV.contains(&name)
+        || name.starts_with("GIT_CONFIG_KEY_")
+        || name.starts_with("GIT_CONFIG_VALUE_")
+}
+
+/// Validated `keeper:` section of a profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keeper {
+    pub egress: Egress,
+    pub stored_logins: Vec<StoredLogin>,
+    /// The `proxy` route when `egress` is [`Egress::Proxy`].
+    pub proxy: Option<Route>,
+}
+
+/// Validated `secrets.<name>.keeper` configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretKeeper {
+    Route(Route),
+    Exception(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Secret {
     pub name: String,
@@ -445,6 +600,8 @@ pub struct Secret {
     /// A file source's path (or a broker's token file) was written with `~`
     /// (see [`Mount::tilde`]).
     pub tilde: bool,
+    /// Set exactly when the profile has a `keeper:` section.
+    pub keeper: Option<SecretKeeper>,
 }
 
 /// A validated profile with the defaults filled in.
@@ -473,6 +630,7 @@ pub struct Profile {
     pub state_dir: Option<PathBuf>,
     pub mounts: Vec<Mount>,
     pub secrets: Vec<Secret>,
+    pub keeper: Option<Keeper>,
 }
 
 /// A podman container or volume name: `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
@@ -756,10 +914,15 @@ fn validate(raw: RawProfile, name: &str, file: &str, env: &Env) -> Result<Profil
         mounts.push(validate_mount(&m.value, &path, file, line, env)?);
     }
 
+    let has_keeper = raw.keeper.is_some();
     let mut secrets = Vec::new();
     for (sname, spanned) in &raw.secrets.0 {
-        secrets.push(validate_secret(sname, spanned, file, home)?);
+        secrets.push(validate_secret(sname, spanned, file, home, has_keeper)?);
     }
+    let keeper = match &raw.keeper {
+        Some(spanned) => Some(validate_keeper(&raw, spanned, &secrets, file)?),
+        None => None,
+    };
     check_broker(&raw, &secrets, file)?;
 
     let harnesses = raw
@@ -785,6 +948,7 @@ fn validate(raw: RawProfile, name: &str, file: &str, env: &Env) -> Result<Profil
         state_dir,
         mounts,
         secrets,
+        keeper,
     })
 }
 
@@ -894,6 +1058,7 @@ fn validate_secret(
     spanned: &Spanned<RawSecret>,
     file: &str,
     home: &Path,
+    has_keeper: bool,
 ) -> Result<Secret> {
     let s = &spanned.value;
     let line = Some(spanned.line);
@@ -909,6 +1074,11 @@ fn validate_secret(
         None => return Err(err("source is required (env, file or broker)")),
         Some(x) => x,
     };
+    if has_keeper && source == SecretSource::Broker {
+        return Err(err(
+            "source broker is not allowed in a keeper profile; use an anthropic route with auth: header instead",
+        ));
+    }
     if source != SecretSource::Broker && (s.url.is_some() || s.token.is_some() || s.route.is_some())
     {
         return Err(err("url, token and route are only for source broker"));
@@ -1004,15 +1174,39 @@ fn validate_secret(
         }
         None => None,
     };
-    let nowhere = source != SecretSource::Broker
-        && s.env.is_empty()
-        && Harness::ALL
+    let has_direct = !s.env.is_empty()
+        || Harness::ALL
             .iter()
-            .all(|h| s.harness_env.get(*h).is_empty())
-        && mount.is_none();
-    if nowhere {
-        return Err(err("goes nowhere: set env, harness-env or mount"));
-    }
+            .any(|h| !s.harness_env.get(*h).is_empty())
+        || mount.is_some();
+    let keeper = match (has_keeper, &s.keeper) {
+        (false, None) => {
+            if source != SecretSource::Broker && !has_direct {
+                return Err(err("goes nowhere: set env, harness-env or mount"));
+            }
+            None
+        }
+        (false, Some(sk)) => {
+            return Err(bad(
+                file,
+                Some(sk.line),
+                &format!("{path}.keeper"),
+                "only allowed in a profile with a `keeper:` section",
+            ));
+        }
+        (true, None) => {
+            return Err(err(
+                "a keeper profile needs `keeper:` on every secret (a route or an exception)",
+            ));
+        }
+        (true, Some(sk)) => {
+            let sk_val = validate_secret_keeper(name, sk, file, &path, has_direct)?;
+            if matches!(sk_val, SecretKeeper::Exception(_)) && !has_direct {
+                return Err(err("goes nowhere: set env, harness-env or mount"));
+            }
+            Some(sk_val)
+        }
+    };
     Ok(Secret {
         name: name.to_string(),
         source: src,
@@ -1025,7 +1219,289 @@ fn validate_secret(
             .as_deref()
             .or(s.token.as_deref())
             .is_some_and(is_tilde),
+        keeper,
     })
+}
+
+/// Validates one `secrets.<name>.keeper` block through [`Route::from_json`] or
+/// as a named exception.
+fn validate_secret_keeper(
+    secret_name: &str,
+    spanned: &Spanned<RawSecretKeeper>,
+    file: &str,
+    secret_path: &str,
+    has_direct: bool,
+) -> Result<SecretKeeper> {
+    let k = &spanned.value;
+    let line = Some(spanned.line);
+    let kpath = format!("{secret_path}.keeper");
+    let fail = |p: &str, m: &str| bad(file, line, p, m);
+    if let Some(reason) = &k.exception {
+        let other = k.route.is_some()
+            || k.socket.is_some()
+            || k.relay.is_some()
+            || k.timeout.is_some()
+            || !k.extra.is_empty();
+        if other {
+            return Err(fail(&kpath, "exception takes no other keeper key"));
+        }
+        if reason.trim().is_empty() {
+            return Err(fail(
+                &format!("{kpath}.exception"),
+                "exception must not be blank",
+            ));
+        }
+        return Ok(SecretKeeper::Exception(reason.clone()));
+    }
+    if has_direct {
+        return Err(fail(
+            secret_path,
+            "a secret with keeper.route cannot set env, harness-env or mount; use keeper.exception to pass it into the container",
+        ));
+    }
+    let Some(route_type) = &k.route else {
+        return Err(fail(&kpath, "needs `route` or `exception`"));
+    };
+    if route_type == "proxy" {
+        return Err(fail(
+            &format!("{kpath}.route"),
+            "`proxy` is for keeper.egress: proxy, not a secret's route",
+        ));
+    }
+    for (key, hint) in [
+        ("type", "use `route`"),
+        ("name", "use `socket`"),
+        ("secret", "it is set from the secret's name"),
+    ] {
+        if k.extra.contains_key(key) {
+            return Err(bad(
+                file,
+                line,
+                &format!("{kpath}.{key}"),
+                format!("`{key}` is not a profile key; {hint}"),
+            ));
+        }
+    }
+    let socket = match &k.socket {
+        Some(s) => s.as_str(),
+        None if route_type == "http" => secret_name,
+        None => route_type.as_str(),
+    };
+    let mut keys = k.extra.clone();
+    keys.insert("type".into(), route_type.clone().into());
+    keys.insert("name".into(), socket.into());
+    keys.insert("secret".into(), secret_name.into());
+    if let Some(relay) = k.relay {
+        keys.insert("relay".into(), relay.into());
+    }
+    if let Some(timeout) = k.timeout {
+        keys.insert("timeout".into(), timeout.into());
+    }
+    let route = Route::from_json(keys).map_err(|m| bad(file, line, &kpath, m))?;
+    if matches!(route.kind, Kind::GitHttp { .. }) && route.relay.is_none() {
+        return Err(fail(&kpath, "git-http route needs `relay`"));
+    }
+    Ok(SecretKeeper::Route(route))
+}
+
+/// Profile-wide validation for a `keeper:` section (docs/design.md, "Profile
+/// format" and "Fail closed").
+fn validate_keeper(
+    raw: &RawProfile,
+    spanned: &Spanned<RawKeeper>,
+    secrets: &[Secret],
+    file: &str,
+) -> Result<Keeper> {
+    let rk = &spanned.value;
+    let err = |line, path, msg: String| Err(bad(file, line, path, msg));
+    if raw.container.ssh != Ssh::Off {
+        return err(
+            None,
+            "container.ssh",
+            "container.ssh: ro is not allowed in a keeper profile; use an ssh-agent route instead"
+                .into(),
+        );
+    }
+    if let Some((k, _)) = raw
+        .container
+        .env
+        .0
+        .iter()
+        .find(|(k, _)| is_keeper_reserved_env(k))
+    {
+        return err(
+            None,
+            "container.env",
+            format!("`{k}` is reserved in a keeper profile"),
+        );
+    }
+    if let Some(k) = raw
+        .container
+        .pass_env
+        .iter()
+        .find(|k| is_keeper_reserved_env(k))
+    {
+        return err(
+            None,
+            "container.pass-env",
+            format!("`{k}` is reserved in a keeper profile"),
+        );
+    }
+
+    let proxy = match (rk.egress, &rk.proxy) {
+        (Egress::Open, None) => None,
+        (Egress::Open, Some(p)) => {
+            return err(
+                Some(p.line),
+                "keeper.proxy",
+                "only allowed with keeper.egress: proxy".into(),
+            );
+        }
+        (Egress::Proxy, None) => {
+            return err(
+                Some(spanned.line),
+                "keeper.proxy",
+                "keeper.egress: proxy requires keeper.proxy.allow".into(),
+            );
+        }
+        (Egress::Proxy, Some(p)) => {
+            let Some(allow) = &p.value.allow else {
+                return err(
+                    Some(p.line),
+                    "keeper.proxy.allow",
+                    "keeper.egress: proxy requires keeper.proxy.allow".into(),
+                );
+            };
+            let relay = p.value.relay.unwrap_or(3128);
+            let obj = serde_json::json!(
+                {"type": "proxy", "name": "proxy", "relay": relay, "allow": allow}
+            );
+            let keys = obj.as_object().expect("json object").clone();
+            Some(Route::from_json(keys).map_err(|m| bad(file, Some(p.line), "keeper.proxy", m))?)
+        }
+    };
+
+    let mut seen_sockets: BTreeMap<&str, String> = BTreeMap::new();
+    let mut seen_relays: BTreeMap<u16, String> = BTreeMap::new();
+    let mut routes: Vec<(&Route, Option<usize>, String, String)> = secrets
+        .iter()
+        .zip(&raw.secrets.0)
+        .filter_map(|(s, (_, rs))| match &s.keeper {
+            Some(SecretKeeper::Route(r)) => Some((
+                r,
+                rs.value.keeper.as_ref().map(|k| k.line),
+                format!("secrets.{}.keeper", s.name),
+                format!("secret {}", s.name),
+            )),
+            _ => None,
+        })
+        .collect();
+    if let Some(route) = &proxy {
+        let pline = rk.proxy.as_ref().map(|p| p.line);
+        routes.push((route, pline, "keeper.proxy".into(), "keeper.proxy".into()));
+    }
+    for (route, line, path, owner) in routes {
+        if let Some(first) = seen_sockets.insert(route.name.as_str(), owner.clone()) {
+            let msg = format!("socket `{}` is already used by {first}", route.name);
+            return err(line, &path, msg);
+        }
+        if let Some(port) = route.relay {
+            if let Some(first) = seen_relays.insert(port, owner) {
+                return err(
+                    line,
+                    &path,
+                    format!("relay port {port} is already used by {first}"),
+                );
+            }
+            if raw.command.is_some() {
+                let msg = format!(
+                    "relay port {port} is not allowed in a profile with command: the entry point starts the relay"
+                );
+                return err(line, &path, msg);
+            }
+            if raw.container.network == Network::Host && rk.egress != Egress::Proxy {
+                let msg = format!(
+                    "relay port {port} is not allowed with container.network: host unless keeper.egress is proxy"
+                );
+                return err(line, &path, msg);
+            }
+        }
+    }
+
+    Ok(Keeper {
+        egress: rk.egress,
+        stored_logins: rk.stored_logins.clone(),
+        proxy,
+    })
+}
+
+/// Formats the keeper section for `bree profile show`: egress mode, one line
+/// per route, and one line per exception with its reason. `None` when the
+/// profile has no `keeper:` section.
+pub fn show_keeper(profile: &Profile) -> Option<String> {
+    let keeper = profile.keeper.as_ref()?;
+    let mut out = format!("keeper      egress {}\n", keeper.egress.name());
+    let routes: Vec<&Route> = profile
+        .secrets
+        .iter()
+        .filter_map(|s| match &s.keeper {
+            Some(SecretKeeper::Route(r)) => Some(r),
+            _ => None,
+        })
+        .chain(keeper.proxy.iter())
+        .collect();
+    if routes.is_empty() {
+        out.push_str("routes      none\n");
+    } else {
+        let rows: Vec<[String; 5]> = routes
+            .iter()
+            .map(|r| {
+                [
+                    r.secret.as_deref().unwrap_or("-").to_string(),
+                    r.kind.name().to_string(),
+                    format!("/run/keeper/{}.sock", r.name),
+                    r.kind.upstream().unwrap_or("").to_string(),
+                    r.relay.map(|p| format!("relay {p}")).unwrap_or_default(),
+                ]
+            })
+            .collect();
+        let widths = [0, 1, 2, 3].map(|c| rows.iter().map(|r| r[c].len()).max().unwrap_or(0));
+        for (i, row) in rows.iter().enumerate() {
+            let mut line = String::from(if i == 0 { "routes    " } else { "          " });
+            for (c, cell) in row.iter().enumerate() {
+                if (c < 4 && widths[c] == 0)
+                    || (cell.is_empty() && row[c + 1..].iter().all(String::is_empty))
+                {
+                    continue;
+                }
+                line.push_str("  ");
+                line.push_str(cell);
+                if c < 4 && row[c + 1..].iter().any(|s| !s.is_empty()) {
+                    for _ in cell.len()..widths[c] {
+                        line.push(' ');
+                    }
+                }
+            }
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+    }
+    let exceptions: Vec<(&str, &str)> = profile
+        .secrets
+        .iter()
+        .filter_map(|s| match &s.keeper {
+            Some(SecretKeeper::Exception(reason)) => Some((s.name.as_str(), reason.as_str())),
+            _ => None,
+        })
+        .collect();
+    if !exceptions.is_empty() {
+        let w = exceptions.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
+        for (i, (name, reason)) in exceptions.iter().enumerate() {
+            let label = if i == 0 { "exceptions" } else { "          " };
+            out.push_str(&format!("{label}  {name:<w$}  {reason}\n"));
+        }
+    }
+    Some(out)
 }
 
 /// The rules a broker secret puts on the whole profile: one broker, the claude
@@ -1750,3 +2226,7 @@ mod tests {
         assert_eq!(p.state_dir, Some(PathBuf::from("/home/alice/s")));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/keeper_profile.rs"]
+mod keeper_tests;
