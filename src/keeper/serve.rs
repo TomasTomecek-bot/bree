@@ -17,9 +17,10 @@ use libc::{SO_PEERCRED, SOL_SOCKET};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::Secrets;
 use super::log::Log;
-use super::request::{Ask, Head, Refusal, bad_request, parse, refused};
-use super::route::{Kind, Route};
+use super::request::{Ask, Head, Refusal, bad_request, decode_path, parse, refused};
+use super::route::{Kind, Route, check_policy};
 use crate::error::{Error, Result};
 use crate::render::hex;
 
@@ -40,6 +41,7 @@ type Answer<T> = std::result::Result<T, Refusal>;
 /// What all sockets of one agent share. `run` is the run tag.
 struct Agent {
     log: Arc<Log>,
+    secrets: Secrets,
     run: Mutex<Option<String>>,
     connections: Arc<AtomicUsize>,
     bytes: Arc<AtomicUsize>,
@@ -71,9 +73,15 @@ pub struct Server {
 impl Server {
     /// Binds `DIR/<name>.sock` for every route, then serves them. The caller's
     /// umask decides the sockets' mode.
-    pub fn start(dir: &Path, routes: Vec<Route>, log: Arc<Log>) -> Result<Server> {
+    pub fn start(
+        dir: &Path,
+        routes: Vec<Route>,
+        secrets: Secrets,
+        log: Arc<Log>,
+    ) -> Result<Server> {
         let agent = Arc::new(Agent {
             log,
+            secrets,
             run: Mutex::default(),
             connections: Arc::default(),
             bytes: Arc::default(),
@@ -204,8 +212,8 @@ impl Client {
         Ok(read)
     }
 
-    /// Reads one request and applies the request rules. `None` is a connection
-    /// that ended without a request.
+    /// Reads one request and applies the request rules and route policy.
+    /// `None` is a connection that ended without a request.
     fn answer(&mut self) -> Answer<Option<Value>> {
         let end = Instant::now() + HEAD_TIME;
         let mut buf = Vec::new();
@@ -242,7 +250,34 @@ impl Client {
         if ask == Ask::Run {
             return self.set_run().map(Some);
         }
-        // The routes' policies and upstreams come with the routes.
+        if let Kind::Http { allow, deny, .. } = &self.route.kind {
+            let head = self.head.as_ref().expect("head was parsed");
+            let decoded = decode_path(&head.target)?;
+            check_policy(allow, deny, &head.method, &decoded).map_err(|r| {
+                let detail = if r == "denied" {
+                    "denied by route policy"
+                } else {
+                    "not allowed by route policy"
+                };
+                refused(r, detail)
+            })?;
+            let has_secret = self.route.secret.as_deref().is_some_and(|name| {
+                let map = self
+                    .agent
+                    .secrets
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                map.get(name).is_some_and(|v| !v.is_empty())
+            });
+            if !has_secret {
+                return Err(Refusal(
+                    502,
+                    "secret_unavailable",
+                    "the secret is unavailable",
+                ));
+            }
+        }
+        // Upstream forwarding comes next.
         Err(refused("not_allowed", "this route does not forward yet"))
     }
 
@@ -284,7 +319,10 @@ impl Client {
     }
 
     fn respond(&self, status: u16, body: &Value) {
-        let reason = if status == 200 { "OK" } else { "Refused" };
+        let reason = ureq::http::StatusCode::from_u16(status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("Error");
         let mut body = body.to_string();
         let length = body.len();
         if self.head.as_ref().is_some_and(|h| h.method == "HEAD") {

@@ -262,6 +262,24 @@ pub struct Line {
     pub pattern: Pattern,
 }
 
+impl Line {
+    pub fn matches(&self, method: &str, decoded_path: &str) -> bool {
+        self.methods.contains(&method) && self.pattern.matches(decoded_path)
+    }
+}
+
+/// Checks `allow` and `deny` lines against a method and decoded path; deny
+/// always wins.
+pub fn check_policy(
+    allow: &[Line],
+    deny: &[Line],
+    method: &str,
+    path: &str,
+) -> Result<(), &'static str> {
+    ensure(!deny.iter().any(|l| l.matches(method, path)), "denied")?;
+    ensure(allow.iter().any(|l| l.matches(method, path)), "not_allowed")
+}
+
 impl TryFrom<String> for Line {
     type Error = &'static str;
     fn try_from(line: String) -> Result<Self, Self::Error> {
@@ -283,6 +301,31 @@ impl TryFrom<String> for Line {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub struct Pattern(pub Vec<String>);
+
+impl Pattern {
+    /// Whether `decoded_path` (from `/`, no query, no `//`) matches this
+    /// pattern. A trailing `/` matches as without it.
+    pub fn matches(&self, decoded_path: &str) -> bool {
+        let rest = decoded_path.trim_matches('/');
+        let req: Vec<_> = rest
+            .split('/')
+            .filter(|_| !rest.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        let tail = self.0.last().is_some_and(|s| s == "**");
+        let prefix = if tail {
+            &self.0[..self.0.len() - 1]
+        } else {
+            &self.0
+        };
+        let ok = if tail {
+            req.len() >= prefix.len()
+        } else {
+            req.len() == prefix.len()
+        };
+        ok && prefix.iter().zip(&req).all(|(p, s)| p == "*" || p == s)
+    }
+}
 
 impl TryFrom<String> for Pattern {
     type Error = &'static str;
