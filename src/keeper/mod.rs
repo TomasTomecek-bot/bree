@@ -5,7 +5,7 @@
 mod log;
 mod protocol;
 mod request;
-mod route;
+pub mod route;
 mod serve;
 
 use std::collections::BTreeMap;

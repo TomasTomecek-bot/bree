@@ -21,7 +21,7 @@ bree is early: some commands of the design exit with
 | `bree export quadlet` | works |
 | `bree capture` | not implemented |
 | `bree profile list` | not implemented |
-| `bree profile show` | not implemented |
+| `bree profile show` | keeper routes and exceptions only |
 | `bree tiers` | not implemented |
 | `bree image pull` | not implemented |
 | `bree doctor` | not implemented |
@@ -199,6 +199,14 @@ bree: 1 of 3 files not current
 
 The second run exits 1. `--diff` adds a unified diff per file.
 
+### `bree profile show`
+
+On a profile with a `keeper:` section (without `--json`), `profile show` prints
+the egress mode, each route (secret, type, socket, upstream if it has one, and
+relay port if set) and each exception with its reason, writes a note on stderr
+that the rest is not implemented, and exits 0. On a profile without `keeper:`,
+and with `--json`, it prints `bree: profile show: not implemented` and exits 2.
+
 ### `bree profile contents`
 
 Lists what a render of the profile would contain, per harness, with the block
@@ -375,13 +383,14 @@ A `~` in a host path becomes `%h`, so systemd fills in the home of the user who
 runs the unit. Put the section into your unit file next to its `[Unit]`,
 `[Service]` and `[Install]` sections, which bree does not write.
 
-A profile with a harness is refused with status 2.
+A profile with a harness or with a `keeper:` section is refused with status 2.
 
 ### Not implemented yet
 
-`bree capture`, `bree profile list`, `bree profile show`, `bree tiers`,
-`bree image pull`, `bree doctor` and `bree completions` are specified in the
-design but print `bree: <command>: not implemented` and exit 2:
+`bree capture`, `bree profile list`, `bree profile show` (for profiles without
+`keeper:` and with `--json`), `bree tiers`, `bree image pull`, `bree doctor`
+and `bree completions` are specified in the design but print
+`bree: <command>: not implemented` and exit 2:
 
 ```
 $ bree -p home tiers

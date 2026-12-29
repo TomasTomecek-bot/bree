@@ -279,6 +279,12 @@ pub fn build(
     suffix: &str,
     lookup: &dyn Fn(&Secret, &Env) -> Result<Option<String>>,
 ) -> Result<Invocation> {
+    if profile.keeper.is_some() {
+        return Err(Error::new(format!(
+            "profile {} has a keeper section; running a keeper profile is not implemented yet",
+            profile.name
+        )));
+    }
     let home = &env.home;
     let cwd = normalize(&env.cwd);
     let fixed_workdir = match &profile.container.workdir {

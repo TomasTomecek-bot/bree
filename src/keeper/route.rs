@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::num::NonZeroU16;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// The methods the request rules let through, and what `*` in a line means.
@@ -124,6 +124,32 @@ impl Route {
 }
 
 impl Kind {
+    /// The route type name as written in profiles and the stdin protocol.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Kind::Anthropic { .. } => "anthropic",
+            Kind::Http { .. } => "http",
+            Kind::Forgejo { .. } => "forgejo",
+            Kind::Github { .. } => "github",
+            Kind::GitHttp { .. } => "git-http",
+            Kind::SshAgent {} => "ssh-agent",
+            Kind::Gws { .. } => "gws",
+            Kind::Proxy { .. } => "proxy",
+        }
+    }
+
+    /// The route's upstream URL, for the forwarding routes that have one.
+    pub fn upstream(&self) -> Option<&str> {
+        match self {
+            Kind::Anthropic { upstream, .. }
+            | Kind::Http { upstream, .. }
+            | Kind::Forgejo { upstream, .. }
+            | Kind::Github { upstream, .. }
+            | Kind::GitHttp { upstream, .. } => Some(&upstream.0),
+            Kind::SshAgent {} | Kind::Gws { .. } | Kind::Proxy { .. } => None,
+        }
+    }
+
     /// The rules that the types of the keys do not hold.
     fn check(&self) -> Result<(), &'static str> {
         const BAD_HEADER: &str = "a header must have a valid name, and not one the keeper drops";
@@ -346,12 +372,13 @@ impl TryFrom<String> for Pattern {
 }
 
 /// One rule of the `proxy` route's `allow`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostRule {
     /// A name, `*.` and a domain, or an address.
     pub host: String,
     /// Port 443 when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ports: Option<Vec<NonZeroU16>>,
     #[serde(default)]
     pub private: bool,

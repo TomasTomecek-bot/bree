@@ -38,6 +38,7 @@ fn main() -> ExitCode {
         Command::Run(args) => run_command(&cli.global, args),
         Command::Render(args) => render_command(&cli.global, args),
         Command::Check(args) => check_command(&cli.global, args),
+        Command::Profile(ProfileCommand::Show { json }) => profile_show_command(&cli.global, *json),
         Command::Profile(ProfileCommand::Contents {
             harnesses,
             adds,
@@ -145,6 +146,24 @@ fn image_build_command(global: &GlobalOpts, no_cache: bool) -> Result<ExitCode, 
         )));
     }
     image::build(&profile.image.reference, no_cache)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `bree profile show`: for a keeper profile (without `--json`), prints the
+/// egress mode, routes and exceptions and notes on stderr that the rest is not
+/// implemented; otherwise stays the `not implemented` stub with exit 2.
+fn profile_show_command(global: &GlobalOpts, json: bool) -> Result<ExitCode, Error> {
+    if json {
+        eprintln!("bree: profile show: not implemented");
+        return Ok(ExitCode::from(EXIT_USAGE));
+    }
+    let Loaded { profile, .. } = load(global)?;
+    let Some(text) = profile::show_keeper(&profile) else {
+        eprintln!("bree: profile show: not implemented");
+        return Ok(ExitCode::from(EXIT_USAGE));
+    };
+    print!("{text}");
+    eprintln!("bree: profile show: the rest is not implemented");
     Ok(ExitCode::SUCCESS)
 }
 
